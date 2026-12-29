@@ -2,7 +2,7 @@
 
 **Run SwiftUI in a browser on Linux, without Xcode.** BloodTest compiles your Swift source to WebAssembly without editing it and uses [Blood](https://github.com/anomalyco/blood) for layout. You or your coding agent can inspect a screen, tap controls and replay the interaction from the CLI.
 
-[Quick start](#quick-start) · [Install](#install-the-toolchains) · [Native comparisons](#native-comparisons) · [SwiftUI coverage](#swiftui-coverage) · [MIT license](LICENSE)
+[For coding agents](#for-coding-agents) · [Quick start](#quick-start) · [Install](#install-the-toolchains) · [Native comparisons](#native-comparisons) · [SwiftUI coverage](#swiftui-coverage) · [MIT license](LICENSE)
 
 <p align="center">
   <a href="examples/Luma.swift"><img width="30%" src="docs/luma.gif" alt="Luma switches landscapes and pulls three glass lenses apart"></a>&nbsp;
@@ -13,6 +13,20 @@
 Recorded in Chromium: [Luma](#try-liquid-glass-with-luma) explores Liquid Glass, [Frost Rush](#play-frost-rush) draws a 3D course with `Canvas`, and [Prism](#try-stateful-iteration-with-prism) animates a gradient poster. Select a GIF to open its Swift source.
 
 BloodTest implements an **experimental subset of SwiftUI**. Use it to iterate on a view, then verify the app in Xcode before shipping. Browser builds need no Apple SDK, account, AI model or npm install.
+
+## For coding agents
+
+Open your Swift project in your agent and paste this prompt. Name a specific screen or interaction if you have one in mind.
+
+```text
+Use https://github.com/anthnykr/bloodtest to preview this app on Linux.
+Read BloodTest's AGENTS.md first. Keep my project unchanged and local.
+Run an existing SwiftUI preview or the app's main screen. Show me a
+screenshot and verify one interaction if the screen has a control.
+If BloodTest can't run it, report the blocker rather than rewriting my app.
+```
+
+The [agent guide](AGENTS.md) covers project selection, JSON responses, screenshots and recovery after a failed build. For a known working example, try Counter below.
 
 ## Quick start
 
