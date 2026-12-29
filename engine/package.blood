@@ -1,0 +1,9 @@
+Package {
+    name: "surface"
+    src: "."
+    caps: []
+    ffi: Ffi {
+        symbols: ["render", "canvas_*"]
+        common: Link { ld_flags: ["--allow-undefined"] }
+    }
+}

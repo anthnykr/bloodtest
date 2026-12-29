@@ -1,0 +1,100 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>BloodTest</title>
+<style>
+  *{box-sizing:border-box} [hidden]{display:none!important}
+  :root{color-scheme:dark;--line:#303136;--muted:#9699a4;--accent:#ff8366;--mono:ui-monospace,'SFMono-Regular',Consolas,'Liberation Mono',monospace}
+  body{margin:0;background:#141518;color:#f0f0f2;font:14px system-ui,sans-serif;height:100dvh;display:flex;flex-direction:column;overflow:hidden}
+  header,nav,button,.brand,.tabs,footer,.row,.info{display:flex;align-items:center}
+  header{height:64px;padding:0 24px;gap:18px;border-bottom:1px solid var(--line);background:#191a1d;flex-shrink:0}
+  .brand{gap:10px;font-size:16px;letter-spacing:-.5px;font-weight:650;white-space:nowrap}
+  svg{width:18px;height:18px;stroke:currentColor;fill:none;stroke-width:1.65;stroke-linecap:round;stroke-linejoin:round;flex-shrink:0}
+  #file{color:#bcbfc8;font:13px var(--mono);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:calc(50vw - 365px)}
+  .slash{color:#53545b;font-size:20px}
+  #status{display:flex;align-items:center;gap:8px;color:#bdc4c7;font-size:12px;margin-left:auto}
+  #status:before{content:'';height:7px;width:7px;background:var(--muted);border-radius:50%}
+  #status.live:before{background:#6ad9a7;box-shadow:0 0 0 4px #67e3ac10}#status.failed:before{background:#ff7a71}
+  button{font:inherit;color:inherit;cursor:pointer;gap:7px;background:none;border:0;justify-content:center;padding:0 11px;height:34px;border-radius:7px;font-size:13px}
+  button:hover{background:#ffffff0c;color:white} button:focus-visible{outline:2px solid #ff957d;outline-offset:2px}
+  nav{position:absolute;left:50%;transform:translateX(-50%);gap:4px;color:#a4a7af}
+  .devices{background:#111214;display:flex;gap:2px;padding:3px;border-radius:9px;border:1px solid #2e3034;margin-right:6px}
+  .devices button{height:31px} nav>button,header>button{width:34px;padding:0}
+  button[aria-pressed=true]{color:#fff;background:#35363b;box-shadow:0 1px 3px #0003}
+  main{display:grid;grid-template-columns:minmax(0,1fr) clamp(350px,36vw,660px);flex:1;min-height:0}
+  #stage{position:relative;overflow:hidden;min-height:0;background:radial-gradient(#34353a 0.8px,transparent 1px) center / 18px 18px,#121316}
+  #screen{position:absolute;top:50%;left:50%;box-shadow:0 0 0 8px #050506,0 0 0 10px #525359,0 0 0 11px #242427,0 18px 65px #0009;background:#fff;overflow:hidden}
+  #screen{color-scheme:light;color:#17171a} #screen.dark{color-scheme:dark;color:white}
+  canvas,#targets{position:absolute;inset:0;width:100%;height:100%}
+  #targets{touch-action:none}
+  #targets [data-role=scroll]:focus-visible{outline:2px solid #ff957d;outline-offset:-2px}
+  #targets>*{position:absolute;border:0;margin:0;background:none;touch-action:manipulation;min-width:0;color:inherit}
+  #targets button:not([data-gesture]):active{background:#80808033} #targets :disabled{cursor:default}
+  #targets [data-gesture]{-webkit-tap-highlight-color:transparent}
+  #targets [data-role=drag]{touch-action:none;cursor:grab} #targets [data-role=drag]:active{cursor:grabbing}
+  #targets :is(input,textarea){padding:0 12px;font:17px system-ui,sans-serif;border-radius:9px;accent-color:#007aff;caret-color:#007aff}
+  #targets textarea{padding:9px 12px;resize:none;touch-action:pan-y}
+  #targets input[type=range]{touch-action:none;cursor:pointer;appearance:none;padding:0}
+  #targets input[type=range]::-webkit-slider-thumb{appearance:none;width:36px;height:24px;background:transparent}
+  #targets input[type=range]::-moz-range-thumb{width:36px;height:24px;border:0;background:transparent}
+  #targets input[type=range]::-moz-range-track{background:transparent}
+  #targets :is(input,textarea):focus{outline:2px solid #007aff;outline-offset:-1px}
+  #targets :is(input,textarea):disabled{opacity:.48;cursor:default}
+  #targets .highlight{box-shadow:0 0 0 2px #ff8366;background:#ff836622}
+  #loading,#failure{position:absolute;top:50%;left:50%;transform:translate(-50%,-50%);width:min(300px,85%);max-height:90%;overflow:auto}
+  #loading{display:grid;grid-template-columns:1fr auto;align-items:center;gap:12px;font-weight:550}
+  #percent{color:var(--muted);font:12px var(--mono)}
+  progress{appearance:none;grid-column:1/-1;width:100%;height:5px;border:none;border-radius:4px;overflow:hidden;background:var(--line);accent-color:var(--accent)}
+  progress::-webkit-progress-bar{background:var(--line)}progress::-webkit-progress-value{background:var(--accent)}
+  #error{white-space:pre-wrap;overflow-wrap:anywhere;font:13px/1.5 var(--mono);color:#ffbbae}
+  #retry{background:#35363b;padding:0 16px}#retry:hover{background:#45464c}
+  aside{display:flex;min-width:0;min-height:0;flex-direction:column;background:#1a1b1e;border-left:1px solid var(--line)}
+  .tabs{padding:0 16px;gap:12px;border-bottom:1px solid var(--line);height:52px;flex-shrink:0}
+  .tabs button{height:100%;color:#a3a6b0;border-radius:0;padding:0 7px;position:relative}
+  .tabs [aria-selected=true]{color:white}.tabs [aria-selected=true]:after{content:'';position:absolute;bottom:-1px;left:0;right:0;height:2px;background:var(--accent)}
+  #code,#inspector{overflow:auto;flex:1;scrollbar-width:thin;scrollbar-color:#42444a transparent}
+  #code{font:13px/1.78 var(--mono);margin:0;padding:20px 0;tab-size:4;color:#e6e4eb}
+  #code div{position:relative;min-height:1lh;padding:0 16px 0 56px;white-space:pre-wrap;overflow-wrap:anywhere} #code div:before{content:attr(data-line);position:absolute;left:6px;text-align:right;color:#81838e;width:32px;user-select:none}
+  #code div:hover{background:#ffffff06} #code b{color:#eaa0dc;font-weight:normal} #code i{font-style:normal;color:#91d5d3} #code em{font-style:normal;color:#ffac8d} #code strong{color:#b7b2ff;font-weight:normal} #code span{color:#969aa5}
+  #inspector{padding:0 22px 22px}h2{color:#a9adb6;font-size:11px;font-weight:600;letter-spacing:1.4px;text-transform:uppercase;margin:26px 0 10px}
+  .row{gap:10px;min-height:44px;justify-content:space-between;border-bottom:1px solid var(--line);overflow-wrap:anywhere}
+  .row small{color:var(--muted);font:11px var(--mono);white-space:nowrap}
+  .info{justify-content:space-between;gap:10px;color:var(--muted);font:12px var(--mono);margin:0 20px}
+  footer{border-top:1px solid var(--line);height:39px;flex-shrink:0;color:var(--muted);font:11px var(--mono);padding:0 22px;gap:12px;background:#191a1d}
+  #previews{max-width:32vw;min-width:0;background:#292b30;color:#ededf0;border:1px solid #42444a;border-radius:6px;font:12px system-ui;padding:3px 8px;cursor:pointer}
+  @media(max-width:620px){#previews:not([hidden]){max-width:55vw;margin-right:auto}#previews:not([hidden])~span{display:none}}
+  #revision{margin-left:auto} #drawer{display:none}
+  @media(max-width:950px){#file,.slash{display:none}main{grid-template-columns:minmax(0,1fr) 330px}}
+  @media(max-width:760px){main{display:flex}#stage{flex:1}aside{position:absolute;inset:56px 0 0;display:none}aside.open{display:flex}#drawer{display:flex}header{height:56px;gap:5px;padding:0 10px}.brand span,.devices span,#status,.footnote{display:none}nav{position:static;transform:none;margin:auto}.devices button{padding:0 9px}footer{padding:0 12px;gap:6px}}
+</style>
+<header>
+  <div class="brand"><img src="bloodtest.png" width="32" height="32" alt=""><span>BloodTest</span></div>
+  <span class="slash">/</span><span id="file"></span>
+  <nav aria-label="Device">
+    <div class="devices">
+      <button id="phone" aria-label="Phone"><svg viewBox="0 0 24 24"><rect x="6" y="2" width="12" height="20" rx="3"/><path d="M11 19h2"/></svg><span>Phone</span></button>
+      <button id="tablet" aria-label="Tablet"><svg viewBox="0 0 24 24"><rect x="4" y="2" width="16" height="20" rx="3"/><path d="M11 19h2"/></svg><span>Tablet</span></button>
+    </div>
+    <button id="rotate" aria-label="Rotate" title="Rotate"><svg viewBox="0 0 24 24"><path d="M3 9V4h5M3 4q11-3 14 4"/><rect x="4" y="11" width="17" height="10" rx="2"/></svg></button>
+    <button id="theme" aria-label="Dark appearance" title="Dark appearance"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path fill="currentColor" d="M12 3v18a9 9 0 0 0 0-18"/></svg></button>
+  </nav>
+  <span id="status">Starting</span>
+  <button title="Restart" aria-label="Restart" id="restart"><svg viewBox="0 0 24 24"><path d="M3 5v6h6M3 11a9 9 0 1 1 2 7"/></svg></button>
+  <button title="Toggle panel" aria-label="Toggle panel" id="drawer"><svg viewBox="0 0 24 24"><rect x="2" y="4" width="20" height="16" rx="3"/><path d="M14 4v16"/></svg></button>
+</header>
+<main>
+  <section id="stage">
+    <div id="loading"><label id="phase" for="progress">Starting preview</label><span id="percent"></span><progress id="progress"></progress></div>
+    <div id="screen" hidden><canvas id="canvas" aria-hidden="true"></canvas><div id="targets"></div></div>
+    <div id="failure" hidden><strong>Preview failed</strong><pre id="error" role="alert"></pre><button id="retry">Retry</button></div>
+  </section>
+  <aside id="panel">
+    <div class="tabs" role="tablist">
+      <button role="tab" id="sourceTab" aria-selected="true"><svg viewBox="0 0 24 24"><path d="m7 7-5 5 5 5m10-10 5 5-5 5M14 4l-4 16"/></svg>Source</button>
+      <button role="tab" id="inspectTab" aria-selected="false"><svg viewBox="0 0 24 24"><path d="M3 9V4h6m6 0h6v5M3 15v5h6m4-8 9 3-4 2-2 5z"/></svg>Inspect</button>
+    </div>
+    <pre id="code" role="tabpanel"></pre><div id="inspector" role="tabpanel" hidden></div>
+  </aside>
+</main>
+<footer><select id="previews" aria-label="Choose preview" hidden></select><span id="dimensions"></span><span class="footnote">·</span><span class="footnote" id="zoom"></span><span id="revision"></span>Swift + Blood · Wasm</footer>

@@ -1,0 +1,267 @@
+namespace surface
+
+// Preorder rows shared with web/host.js. The end offset skips an entire subtree.
+priv const STRIDE: u64 = 24
+priv const END: u64 = 1
+priv const FIXED: u64 = 2
+priv const ALIGN: u64 = 4
+priv const GAP: u64 = 6
+priv const INSET: u64 = 7
+priv const LIMIT: u64 = 11
+priv const SHIFT: u64 = 13
+priv const POSITION: u64 = 15
+priv const IDEAL: u64 = 16
+priv const FLEX: u64 = 18
+priv const ORIGIN: u64 = 20
+priv const SIZE: u64 = 22
+
+priv extern service Canvas {
+    fn push(index: u32, x: f64, y: f64, w: f64, h: f64) = "canvas_push"
+    fn draw(kind: u32, x: f64, y: f64, w: f64, h: f64, radius: f64) = "canvas_draw"
+    fn wrap(index: u32, width: f64) -> f64 = "canvas_wrap"
+    fn placed() = "canvas_placed"
+    fn pop() = "canvas_pop"
+}
+
+priv fn positive(value: f64) -> f64 { if value > 0.0 { value } else { 0.0 } }
+
+// A horizontal stack adds widths and takes the tallest height. A vertical
+// stack reverses the axes. Overlays measure both axes by their largest child.
+priv fn measure(mut rows: [f64], i: u64, axis: u64) {
+    let sum = rows[i] == (2 - axis).to_f64() || (rows[i] == 17.0 && axis == 1)
+    let child = i + STRIDE
+    let size = rows[i + IDEAL + axis]
+    let flex = rows[i + FLEX + axis]
+    while child < rows[i + END].to_u64() {
+        // Decorations receive the base view's proposal, but never enlarge it.
+        if rows[i] == 14.0 && child != i + STRIDE { break }
+        if rows[i] == 15.0 && rows[child + END] < rows[i + END] {
+            child = rows[child + END].to_u64()
+            continue
+        }
+        let ideal = rows[child + IDEAL + axis]
+        if sum {
+            if child != i + STRIDE { size += rows[i + GAP] }
+            size += ideal
+        } else if ideal > size { size = ideal }
+        if rows[child + FLEX + axis] > 0.0 { flex = 1.0 }
+        child = rows[child + END].to_u64()
+    }
+    let fixed = rows[i + FIXED + axis]
+    let limit = rows[i + LIMIT + axis]
+    if rows[i] == 16.0 && axis == 1 && rows[i + GAP] > 0.0 {
+        size = rows[i + SIZE] / rows[i + GAP]
+    }
+    // A scroll viewport takes the proposal, not its content's full extent.
+    if rows[i] == 10.0 || rows[i] == 11.0 { size = 0.0; flex = 1.0 }
+    size += rows[i + INSET + axis] + rows[i + INSET + axis + 2]
+    if rows[i + POSITION] != 0.0 { flex = 1.0; size = 0.0 }
+    if limit >= 0.0 { flex = 1.0; if size > limit { size = limit } }
+    if fixed >= 0.0 { flex = 0.0; size = fixed }
+    rows[i + IDEAL + axis] = positive(size)
+    rows[i + FLEX + axis] = flex
+}
+
+priv fn place(mut rows: [f64], i: u64, axis: u64) {
+    let sum = rows[i] == (2 - axis).to_f64() || (rows[i] == 17.0 && axis == 1)
+    let start = i + STRIDE
+    let end = rows[i + END].to_u64()
+    let available = positive(rows[i + SIZE + axis] - rows[i + INSET + axis] - rows[i + INSET + axis + 2])
+    let cursor = rows[i + ORIGIN + axis] + rows[i + INSET + axis]
+    // A fixed child can enlarge a ZStack before its enclosing frame clips it.
+    // Look through modifiers, but don't let unwrapped text widen the proposal.
+    if i != 0 && rows[i] == 3.0 && rows[i + IDEAL + axis] > available {
+        let extent = available
+        let c = start
+        while c < end {
+            let layer = c
+            while rows[layer] == 0.0 && rows[layer + FIXED + axis] < 0.0 && layer + STRIDE < rows[layer + END].to_u64() {
+                layer += STRIDE
+            }
+            if rows[layer + FIXED + axis] >= 0.0 && rows[c + IDEAL + axis] > extent { extent = rows[c + IDEAL + axis] }
+            c = rows[c + END].to_u64()
+        }
+        // Oversized decoration stacks still pin to the requested edge.
+        cursor -= (extent - available) * (1.0 + rows[i + ALIGN + axis]) * 0.5
+        available = extent
+    }
+    let free = available
+    let slots = 0.0
+    let compressible = 0.0
+    if sum {
+        let c = start
+        while c < end {
+            free -= rows[c + IDEAL + axis]
+            if c != start { free -= rows[i + GAP] }
+            slots += rows[c + FLEX + axis]
+            if rows[c + FIXED + axis] < 0.0 { compressible += rows[c + IDEAL + axis] }
+            c = rows[c + END].to_u64()
+        }
+        if slots == 0.0 && (axis == 1 || free > 0.0 || compressible == 0.0) { cursor += free * 0.5 }
+    }
+    let child = start
+    while child < end {
+        let size = rows[child + IDEAL + axis]
+        let scroll = rows[i] == (11 - axis).to_f64()
+        if scroll {
+            // The viewport has one content stack. Keep the legal travel and
+            // the clamped offset on its row for hit testing and the thumb.
+            let travel = positive(size - available)
+            let offset = positive(rows[i + GAP])
+            if offset > travel { offset = travel }
+            rows[i + GAP] = offset
+            rows[i + IDEAL + axis] = travel
+            cursor -= offset
+        } else if rows[child + FLEX + axis] > 0.0 {
+            if sum { size += positive(free) / slots } else { size = available }
+            let limit = rows[child + LIMIT + axis]
+            if limit >= 0.0 && size > limit { size = limit }
+        }
+        if axis == 0 && !scroll && rows[child + FIXED] < 0.0 {
+            if sum && free < 0.0 && compressible > 0.0 { size *= positive(1.0 + free / compressible) }
+            if !sum && size > available { size = available }
+        }
+        let origin = cursor
+        if !sum && !scroll { origin += (available - size) * (1.0 + rows[i + ALIGN + axis]) * 0.5 }
+        if rows[i + POSITION] != 0.0 {
+            origin = cursor + rows[i + SHIFT + axis] - size * 0.5
+        }
+        if rows[child + POSITION] == 0.0 { origin += rows[child + SHIFT + axis] }
+        rows[child + ORIGIN + axis] = origin
+        rows[child + SIZE + axis] = size
+        if sum { cursor += size + rows[i + GAP] }
+        child = rows[child + END].to_u64()
+    }
+}
+
+// Emit a balanced display list. Browser primitives paint in local coordinates.
+priv fn paint(rows: [f64], i: u64) needs { Canvas } {
+    let w = rows[i + SIZE]
+    let h = rows[i + SIZE + 1]
+    Canvas.push((i / STRIDE).to_u32(), rows[i + ORIGIN], rows[i + ORIGIN + 1], w, h)
+    let kind = rows[i].to_u32()
+    match kind {
+        5 => Canvas.draw(1, 0.0, 0.0, w, h, 0.0)
+        6 => Canvas.draw(2, 0.0, 0.0, w, h, h * 0.5)
+        7 => {
+            // The thumb aligns to the trailing edge; the track extends past it.
+            Canvas.draw(1, 0.0, 0.0, positive(w - 71.0), h, 0.0)
+            Canvas.draw(3, w - 61.0, (h - 28.0) * 0.5, 63.0, 28.0, 14.0)
+            let knob = if rows[i + GAP] > 0.0 { w - 37.0 } else { w - 59.0 }
+            Canvas.draw(4, knob, (h - 24.0) * 0.5, 37.0, 24.0, 12.0)
+        }
+        8 => Canvas.draw(5, 0.0, 0.0, w, h, 9.0)
+        9 => {
+            let radius = rows[i + GAP]
+            let side = if w < h { w } else { h }
+            if radius == -1.0 {
+                Canvas.draw(6, (w - side) * 0.5, (h - side) * 0.5, side, side, side * 0.5)
+            } else {
+                Canvas.draw(6, 0.0, 0.0, w, h, if radius == -2.0 { side * 0.5 } else { radius })
+            }
+        }
+        10 => Canvas.draw(7, rows[i + GAP], rows[i + IDEAL + 1], w, h, 0.0)
+        11 => Canvas.draw(7, rows[i + GAP], rows[i + IDEAL], w, h, 0.0)
+        12 => Canvas.draw(8, 0.0, 0.0, w, h, 0.0)
+        13 => {
+            Canvas.draw(5, 0.0, 0.0, w, h, h * 0.5)
+            Canvas.draw(9, 0.0, 0.0, w * rows[i + GAP], h, h * 0.5)
+        }
+        _ => {}
+    }
+}
+
+// A Grid shares each column's widest natural size and flexibility across
+// rows. Recompute row widths before the grid contributes to its parent.
+priv fn columns(mut rows: [f64], i: u64) {
+    let widths: Vec<f64> = []
+    let flexible: Vec<f64> = []
+    let pass: u64 = 0
+    while pass < 2 {
+        let row = i + STRIDE
+        while row < rows[i + END].to_u64() {
+            if rows[row] == 2.0 {
+                let cell = row + STRIDE
+                let col: u64 = 0
+                while cell < rows[row + END].to_u64() {
+                    if pass == 0 {
+                        if col == widths.len() { widths.push(0.0); flexible.push(0.0) }
+                        if rows[cell + IDEAL] > widths[col] { widths[col] = rows[cell + IDEAL] }
+                        if rows[cell + FLEX] > 0.0 { flexible[col] = 1.0 }
+                    } else {
+                        rows[cell + IDEAL] = widths[col]
+                        rows[cell + FLEX] = flexible[col]
+                    }
+                    col += 1
+                    cell = rows[cell + END].to_u64()
+                }
+                if pass == 1 { rows[row + IDEAL] = 0.0; measure(mut rows, row, 0) }
+            }
+            row = rows[row + END].to_u64()
+        }
+        pass += 1
+    }
+}
+
+@export("render")
+pub fn render(mut rows: [f64], width: f64, height: f64) -> bool needs { Canvas } {
+    let n = rows.len()
+    if n == 0 || n % STRIDE != 0 || rows[END] != n.to_f64() { return false }
+    let i = n
+    while i > 0 {
+        i -= STRIDE
+        let end = rows[i + END].to_u64()
+        if end <= i || end > n || end % STRIDE != 0 { return false }
+        if rows[i] == 17.0 { columns(mut rows, i) }
+        measure(mut rows, i, 0)
+    }
+    rows[SIZE] = width
+    // Resolve widths before measuring heights so line breaks contribute to
+    // stack spacing and to the scrollable extent, including after rotation.
+    while i < n {
+        place(mut rows, i, 0)
+        i += STRIDE
+    }
+    while i > 0 {
+        i -= STRIDE
+        if rows[i] == 5.0 && rows[i + SIZE] < rows[i + IDEAL] {
+            rows[i + IDEAL + 1] = Canvas.wrap((i / STRIDE).to_u32(), rows[i + SIZE])
+        }
+        measure(mut rows, i, 1)
+    }
+    rows[SIZE + 1] = height
+    let reflow = 0
+    while i < n {
+        // Height constraints may narrow an aspect-fit view or widen a fill.
+        // Re-propose widths only within that subtree, leaving siblings alone.
+        if rows[i] == 16.0 && rows[i + GAP] > 0.0 {
+            let ratio = rows[i + GAP]
+            let w = rows[i + SIZE]
+            let h = rows[i + SIZE + 1]
+            if (w > h * ratio) == (rows[i + ALIGN] == 0.0) {
+                rows[i + ORIGIN] += (w - h * ratio) * 0.5
+                rows[i + SIZE] = h * ratio
+                if rows[i + END].to_u64() > reflow { reflow = rows[i + END].to_u64() }
+            } else {
+                rows[i + ORIGIN + 1] += (h - w / ratio) * 0.5
+                rows[i + SIZE + 1] = w / ratio
+            }
+        }
+        if i < reflow { place(mut rows, i, 0) }
+        place(mut rows, i, 1)
+        i += STRIDE
+    }
+    Canvas.placed()
+    i = 0
+    let ends: Vec<u64> = []
+    while i < n {
+        paint(rows, i)
+        ends.push(rows[i + END].to_u64())
+        i += STRIDE
+        while ends.len() > 0 && ends[ends.len() - 1] == i {
+            let _ = ends.pop() ?? 0
+            Canvas.pop()
+        }
+    }
+    ends.len() == 0
+}

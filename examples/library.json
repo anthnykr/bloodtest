@@ -1,0 +1,9 @@
+[
+  ["scroll", "Shelf", 1000],
+  ["tap", "Paper Trails"],
+  ["tap", "Increment Page 0"],
+  ["tap", "Favorite"],
+  ["tap", "Edit note"],
+  ["fill", "Your note", "Read chapter two next."],
+  ["tap", "Done"]
+]

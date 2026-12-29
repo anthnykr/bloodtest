@@ -1,0 +1,6 @@
+.build/
+.blood/
+*.wasm
+.bloodtest/
+.amp/portals/
+.DS_Store
