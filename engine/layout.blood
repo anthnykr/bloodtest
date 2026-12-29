@@ -1,7 +1,7 @@
 namespace surface
 
 // Preorder rows shared with web/host.js. The end offset skips an entire subtree.
-priv const STRIDE: u64 = 24
+priv const STRIDE: u64 = 32
 priv const END: u64 = 1
 priv const FIXED: u64 = 2
 priv const ALIGN: u64 = 4
@@ -14,6 +14,13 @@ priv const IDEAL: u64 = 16
 priv const FLEX: u64 = 18
 priv const ORIGIN: u64 = 20
 priv const SIZE: u64 = 22
+priv const Z: u64 = 24
+priv const LINE_HEIGHT: u64 = 25
+priv const MODAL: u64 = 26
+priv const HAS_Z: u64 = 27
+// Kind-specific arguments: slider flag/min/max/value, image mode/ratio,
+// or the enclosing stack kind inherited through transparent modifiers.
+priv const ARG: u64 = 28
 
 priv extern service Canvas {
     fn push(index: u32, x: f64, y: f64, w: f64, h: f64) = "canvas_push"
@@ -24,6 +31,69 @@ priv extern service Canvas {
 }
 
 priv fn positive(value: f64) -> f64 { if value > 0.0 { value } else { 0.0 } }
+
+// Resolve leaf sizes before the width pass overwrites intrinsic dimensions.
+priv fn intrinsic(mut rows: [f64], i: u64) {
+    let kind = rows[i].to_u32()
+    match kind {
+        4 => {
+            if rows[i + ARG] != 1.0 { rows[i + FLEX] = 1.0 }
+            if rows[i + ARG] != 2.0 { rows[i + FLEX + 1] = 1.0 }
+        }
+        7 => {
+            rows[i + IDEAL] += 71.0
+            rows[i + IDEAL + 1] = rows[i + IDEAL + 1].max(28.0)
+            rows[i + FLEX] = 1.0
+        }
+        8 => {
+            rows[i + IDEAL] = 80.0
+            rows[i + IDEAL + 1] = (rows[i + LINE_HEIGHT] + 12.0).max(42.0)
+            rows[i + FLEX] = 1.0
+        }
+        9 => { rows[i + FLEX] = 1.0; rows[i + FLEX + 1] = 1.0 }
+        13 => { rows[i + IDEAL + 1] = 6.0; rows[i + FLEX] = 1.0 }
+        _ => {}
+    }
+    let end = rows[i + END].to_u64()
+    let child = i + STRIDE
+    while child < end {
+        if rows[child] == 0.0 || rows[child] == 4.0 {
+            rows[child + ARG] = if kind == 0 { rows[i + ARG] } else { rows[i] }
+        }
+        child = rows[child + END].to_u64()
+    }
+}
+
+priv fn modifiers(mut rows: [f64], i: u64) {
+    let end = rows[i + END].to_u64()
+    let child = i + STRIDE
+    // The first explicit zIndex wins through a chain of modifiers. A nested
+    // stack creates its own stacking context and never leaks its children's z.
+    if rows[i + HAS_Z] == 0.0 {
+        while child < end {
+            if rows[child + HAS_Z] != 0.0 {
+                rows[i + Z] = rows[child + Z]
+                rows[i + HAS_Z] = 1.0
+                break
+            }
+            child = rows[child + END].to_u64()
+        }
+    }
+    if rows[i] != 16.0 || rows[i + GAP] > 0.0 { return }
+    child = i + STRIDE
+    while child < end && rows[child] == 0.0 && (rows[child + FIXED] < 0.0 || rows[child + FIXED + 1] < 0.0) {
+        child += STRIDE
+    }
+    rows[i + GAP] = 1.0
+    if child < end {
+        for field in [FIXED, IDEAL] {
+            if rows[child + field] > 0.0 && rows[child + field + 1] > 0.0 {
+                rows[i + GAP] = rows[child + field] / rows[child + field + 1]
+                break
+            }
+        }
+    }
+}
 
 // A horizontal stack adds widths and takes the tallest height. A vertical
 // stack reverses the axes. Overlays measure both axes by their largest child.
@@ -138,19 +208,33 @@ priv fn place(mut rows: [f64], i: u64, axis: u64) {
 priv fn paint(rows: [f64], i: u64) needs { Canvas } {
     let w = rows[i + SIZE]
     let h = rows[i + SIZE + 1]
-    Canvas.push((i / STRIDE).to_u32(), rows[i + ORIGIN], rows[i + ORIGIN + 1], w, h)
+    let x = rows[i + ORIGIN]
+    let y = rows[i + ORIGIN + 1]
+    Canvas.push((i / STRIDE).to_u32(), x, y, w, h)
     let kind = rows[i].to_u32()
     match kind {
         5 => Canvas.draw(1, 0.0, 0.0, w, h, 0.0)
-        6 => Canvas.draw(2, 0.0, 0.0, w, h, h * 0.5)
+        6 => Canvas.draw(2, snap_text(x) - x, snap_text(y) - y, w, h, h * 0.5)
         7 => {
             // The thumb aligns to the trailing edge; the track extends past it.
             Canvas.draw(1, 0.0, 0.0, positive(w - 71.0), h, 0.0)
-            Canvas.draw(3, w - 61.0, (h - 28.0) * 0.5, 63.0, 28.0, 14.0)
+            Canvas.draw(3, w - 61.0, snap_text(y + (h - 28.0) * 0.5) - y, 63.0, 28.0, 14.0)
             let knob = if rows[i + GAP] > 0.0 { w - 37.0 } else { w - 59.0 }
-            Canvas.draw(4, knob, (h - 24.0) * 0.5, 37.0, 24.0, 12.0)
+            Canvas.draw(4, knob, snap_text(y + (h - 24.0) * 0.5) - y, 37.0, 24.0, 12.0)
         }
-        8 => Canvas.draw(5, 0.0, 0.0, w, h, 9.0)
+        8 => {
+            if rows[i + ARG] == 0.0 { Canvas.draw(5, 0.0, 0.0, w, h, 9.0) }
+            else {
+                let low = rows[i + ARG + 1]
+                let high = rows[i + ARG + 2]
+                let fraction = if high > low { positive((rows[i + ARG + 3] - low) / (high - low)).min(1.0) } else { 0.0 }
+                let knob = w.min(36.0)
+                let center = knob * 0.5 + (w - knob) * fraction
+                Canvas.draw(10, 0.0, h * 0.5 - 3.0, w, 6.0, 3.0)
+                Canvas.draw(9, 0.0, h * 0.5 - 3.0, center, 6.0, 3.0)
+                Canvas.draw(11, center - knob * 0.5, h * 0.5 - 12.0, knob, 24.0, 12.0)
+            }
+        }
         9 => {
             let radius = rows[i + GAP]
             let side = if w < h { w } else { h }
@@ -160,9 +244,28 @@ priv fn paint(rows: [f64], i: u64) needs { Canvas } {
                 Canvas.draw(6, 0.0, 0.0, w, h, if radius == -2.0 { side * 0.5 } else { radius })
             }
         }
-        10 => Canvas.draw(7, rows[i + GAP], rows[i + IDEAL + 1], w, h, 0.0)
-        11 => Canvas.draw(7, rows[i + GAP], rows[i + IDEAL], w, h, 0.0)
-        12 => Canvas.draw(8, 0.0, 0.0, w, h, 0.0)
+        10 | 11 => {
+            let axis: u64 = if kind == 11 { 0 } else { 1 }
+            let span = rows[i + SIZE + axis]
+            let offset = rows[i + GAP]
+            let travel = rows[i + IDEAL + axis]
+            Canvas.draw(7, offset, travel, w, h, 0.0)
+            if travel > 0.0 && rows[i + ARG] != 0.0 {
+                let length = (span * span / (span + travel)).max(20.0)
+                let start = (span - length) * offset / travel
+                if axis == 0 { Canvas.draw(12, start, h - 5.0, length, 3.0, 2.0) }
+                else { Canvas.draw(12, w - 5.0, start, 3.0, length, 2.0) }
+            }
+        }
+        12 => {
+            let mode = rows[i + ARG]
+            let ratio = rows[i + ARG + 1]
+            if mode == 0.0 { Canvas.draw(8, 0.0, 0.0, w, h, 0.0) }
+            else {
+                let size = if mode == 1.0 { (w / ratio).min(h) } else { (w / ratio).max(h) }
+                Canvas.draw(8, (w - size * ratio) * 0.5, (h - size) * 0.5, size * ratio, size, 0.0)
+            }
+        }
         13 => {
             Canvas.draw(5, 0.0, 0.0, w, h, h * 0.5)
             Canvas.draw(9, 0.0, 0.0, w * rows[i + GAP], h, h * 0.5)
@@ -207,11 +310,27 @@ priv fn columns(mut rows: [f64], i: u64) {
 pub fn render(mut rows: [f64], width: f64, height: f64) -> bool needs { Canvas } {
     let n = rows.len()
     if n == 0 || n % STRIDE != 0 || rows[END] != n.to_f64() { return false }
-    let i = n
-    while i > 0 {
-        i -= STRIDE
+    let i: u64 = 0
+    while i < n {
         let end = rows[i + END].to_u64()
         if end <= i || end > n || end % STRIDE != 0 { return false }
+        i += STRIDE
+    }
+    i = 0
+    while i < n {
+        intrinsic(mut rows, i)
+        i += STRIDE
+    }
+    while i > 0 {
+        i -= STRIDE
+        match rows[i].to_u32() {
+            0 | 14 | 15 | 16 => modifiers(mut rows, i)
+            _ => {}
+        }
+    }
+    i = n
+    while i > 0 {
+        i -= STRIDE
         if rows[i] == 17.0 { columns(mut rows, i) }
         measure(mut rows, i, 0)
     }
@@ -252,16 +371,43 @@ pub fn render(mut rows: [f64], width: f64, height: f64) -> bool needs { Canvas }
         i += STRIDE
     }
     Canvas.placed()
-    i = 0
-    let ends: Vec<u64> = []
-    while i < n {
+    // Paint siblings by z without disturbing their layout order. A sentinel
+    // closes each subtree, including sorted stacks nested inside other stacks.
+    let pending: Vec<u64> = [0]
+    while pending.len() > 0 {
+        i = pending.pop() ?? n
+        if i == n { Canvas.pop(); continue }
         paint(rows, i)
-        ends.push(rows[i + END].to_u64())
-        i += STRIDE
-        while ends.len() > 0 && ends[ends.len() - 1] == i {
-            let _ = ends.pop() ?? 0
-            Canvas.pop()
+        let child = i + STRIDE
+        let end = rows[i + END].to_u64()
+        if child == end { Canvas.pop(); continue }
+        pending.push(n)
+        let first = pending.len()
+        let layered = false
+        while child < end {
+            pending.push(child)
+            if rows[child + Z] != 0.0 { layered = true }
+            child = rows[child + END].to_u64()
+        }
+        if child != end { return false }
+        let kind = rows[i].to_u32()
+        let last = pending.len()
+        let siblings = pending.slice_mut(first, last)
+        if layered && (kind == 1 || kind == 2 || kind == 3 || kind == 17) {
+            siblings.sort_by(|a: u64, b: u64| -> std.Ordering {
+                if rows[a + MODAL] < rows[b + MODAL] { return .Greater }
+                if rows[a + MODAL] > rows[b + MODAL] { return .Less }
+                if rows[a + Z] < rows[b + Z] { return .Greater }
+                if rows[a + Z] > rows[b + Z] { return .Less }
+                b.cmp(a)
+            })
+        } else {
+            let j: u64 = 0
+            while j < siblings.len() / 2 {
+                siblings.swap(j, siblings.len() - 1 - j)
+                j += 1
+            }
         }
     }
-    ends.len() == 0
+    true
 }

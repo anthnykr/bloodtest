@@ -1,0 +1,220 @@
+namespace surface
+
+@repr(C) @derive(Copy)
+pub struct ScrollRect {
+    x: f64
+    y: f64
+    width: f64
+    height: f64
+}
+
+// Control order is paint order. A button over a viewport is still scrollable.
+@export("input_scroll_at")
+pub fn input_scroll_at(rects: [ScrollRect], x: f64, y: f64, left: f64, top: f64, pixels: f64, width: f64) -> i32 {
+    let scale = pixels / width
+    let px = (x - left) / scale
+    let py = (y - top) / scale
+    let i = rects.len()
+    while i > 0 {
+        i -= 1
+        let r = rects[i]
+        if px >= r.x && px < r.x + r.width && py >= r.y && py < r.y + r.height { return i.to_i32() }
+    }
+    -1
+}
+
+@repr(C) @derive(Copy)
+pub struct ScrollMotion {
+    start: f64
+    offset: f64
+    time: f64
+    delta: f64
+    velocity: f64
+    captured: f64
+    next: f64
+}
+
+// Modes 0..2 are WheelEvent.deltaMode, then points, swipe, release and coast.
+// Return whether the browser should request another frame of inertia.
+@export("input_scroll")
+pub fn input_scroll(mut s: ScrollMotion, mode: u32, value: f64, time: f64, current: f64,
+                    limit: f64, page: f64, width: f64, pixels: f64) -> bool {
+    s.next = current
+    let delta = value
+    match mode {
+        0 => { delta *= width / pixels }
+        1 => { delta *= 16.0 }
+        2 => { delta *= page }
+        3 => {}
+        4 => {
+            delta = (s.start - value) * width / pixels
+            if s.captured == 0.0 && delta.abs() < 5.0 { return false }
+            s.captured = 1.0
+            let speed = (delta - s.delta) / std.f64.max(8.0, time - s.time)
+            s.velocity = 0.35 * s.velocity + 0.65 * speed
+            s.time = time
+            s.delta = delta
+            delta = s.offset - current + delta
+        }
+        5 => {
+            // Release uses event time for freshness, the animation clock thereafter.
+            if value - s.time > 90.0 || s.velocity.abs() < 0.05 { return false }
+            s.velocity = std.f64.clamp(s.velocity, -4.0, 4.0)
+            s.time = time
+            return true
+        }
+        6 => {
+            // Integrate exponential deceleration in points/ms, independent of refresh rate.
+            let decay = std.f64.exp(-std.f64.max(0.0, time - s.time) / 260.0)
+            delta = s.velocity * 260.0 * (1.0 - decay)
+            s.velocity *= decay
+            s.time = time
+        }
+        _ => { return false }
+    }
+    s.next = std.f64.clamp(current + delta, 0.0, limit)
+    mode == 6 && s.next > 0.0 && s.next < limit && s.velocity.abs() > 0.01
+}
+
+// One session per captured pointer, with a row per simultaneous recognizer.
+// Only the tap history survives a new pointerdown on the same element.
+@repr(C)
+pub struct Touch {
+    last_tap: f64
+    taps: f64
+    left: f64
+    top: f64
+    width: f64
+    height: f64
+    scale: f64
+    origin_x: f64
+    origin_y: f64
+    start_x: f64
+    start_y: f64
+    distance: f64
+    held: f64
+    span: f64
+    angle: f64
+    rotation: f64
+    time: f64
+}
+
+@repr(C) @derive(Copy)
+pub struct Recognizer {
+    role: f64
+    threshold: f64
+    count: f64
+    phase: f64
+    x: f64
+    y: f64
+    active: f64
+}
+
+priv const TAP: f64 = 0.0
+priv const HOLD: f64 = 1.0
+priv const DRAG: f64 = 2.0
+priv const PINCH: f64 = 3.0
+priv const ROTATE: f64 = 4.0
+
+priv const DOWN: u32 = 0
+priv const MOVE: u32 = 1
+priv const UP: u32 = 2
+priv const CANCEL: u32 = 3
+priv const PAIR: u32 = 4
+priv const TIMER: u32 = 5
+priv const COMMAND: u32 = 6
+
+priv fn transform(mut g: Recognizer, value: f64, base: f64, elapsed: f64, up: bool) {
+    if g.active == 0.0 {
+        if (value - base).abs() < g.threshold { return }
+        g.x = base
+        g.active = 1.0
+    }
+    // End delivers the final position but the velocity of the last move.
+    if !up { g.y = (value - g.x) * 1000.0 / std.f64.max(1.0, elapsed) }
+    g.x = value
+    g.phase = if up { 2.0 } else { 1.0 }
+}
+
+// A negative phase means no callback. Otherwise phase and x/y go to preview_event.
+@export("input_gesture")
+pub fn input_gesture(mut s: Touch, mut gestures: [Recognizer], event: u32, x: f64, y: f64,
+                     x2: f64, y2: f64, time: f64, timer: u32) {
+    let up = event == UP
+    let dx = (x - s.start_x) / s.scale
+    let dy = (y - s.start_y) / s.scale
+    let scale = 1.0
+    if event == DOWN {
+        s.start_x = x
+        s.start_y = y
+        s.origin_x = (x - s.left) / s.scale
+        s.origin_y = (y - s.top) / s.scale
+    } else if event == PAIR {
+        s.taps = 0.0
+        s.span = std.f64.max(1.0, std.f64.hypot(x2 - x, y2 - y))
+        s.angle = std.f64.atan2(y2 - y, x2 - x)
+        s.origin_x = (x + (x2 - x) * 0.5 - s.left) / s.width
+        s.origin_y = (y + (y2 - y) * 0.5 - s.top) / s.height
+    } else if event == COMMAND {
+        // Agent translations are already in points, starting at the view center.
+        s.origin_x = s.width * 0.5
+        s.origin_y = s.height * 0.5
+        s.distance = std.f64.hypot(dx, dy)
+    } else if event == TIMER {
+        // A hold timer is not a new pointer sample.
+    } else if s.span > 0.0 {
+        scale = std.f64.hypot(x2 - x, y2 - y) / s.span
+        let angle = std.f64.atan2(y2 - y, x2 - x)
+        // Unwrap the ±π crossing so rotation can continue over multiple turns.
+        let turn = angle - s.angle
+        if turn > std.f64.PI { turn -= 2.0 * std.f64.PI }
+        if turn < -std.f64.PI { turn += 2.0 * std.f64.PI }
+        s.rotation += turn
+        s.angle = angle
+    } else {
+        s.distance = std.f64.max(s.distance, std.f64.hypot(dx, dy))
+        if up {
+            s.taps = if time - s.last_tap < 350.0 { s.taps + 1.0 } else { 1.0 }
+            s.last_tap = time
+        }
+    }
+
+    let i: u64 = 0
+    while i < gestures.len() {
+        let g = gestures[i]
+        g.phase = -1.0
+        if g.role == HOLD {
+            if event == DOWN {
+                g.active = 1.0
+                g.phase = 1.0
+            } else if g.active != 0.0 {
+                if event == TIMER {
+                    if i == timer.to_u64() { g.phase = 2.0; s.held = 1.0 }
+                } else if up || event == CANCEL || event == PAIR || s.distance > g.threshold {
+                    g.active = 0.0
+                    g.phase = 3.0
+                }
+            }
+        } else if event == MOVE || up || event == COMMAND {
+            if event == COMMAND && (g.role == PINCH || g.role == ROTATE) {
+                // Explicit agent transforms bypass thresholds and have no anchor.
+                g.phase = 1.0
+                g.x = x
+            } else if s.span > 0.0 {
+                if g.role == PINCH { transform(mut g, scale, 1.0, time - s.time, up) }
+                if g.role == ROTATE { transform(mut g, s.rotation, 0.0, time - s.time, up) }
+            } else if g.role == DRAG && s.distance >= g.threshold {
+                g.phase = if up { 2.0 } else { 1.0 }
+                g.x = dx
+                g.y = dy
+            } else if g.role == TAP && up && s.held == 0.0 && s.distance <= g.threshold {
+                let count = g.count.abs().to_u64()
+                if count != 0 && s.taps.to_u64() % count == 0 { g.phase = 0.0 }
+            }
+        }
+        gestures[i] = g
+        i += 1
+    }
+    if event != TIMER { s.time = time }
+    if s.held != 0.0 || s.distance > 10.0 || event == CANCEL { s.taps = 0.0 }
+}

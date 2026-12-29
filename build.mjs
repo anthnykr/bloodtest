@@ -42,7 +42,11 @@ async function runtime() {
       (linkage === 'cdecl' ? exports : imports).push(symbol)
     }
   }
-  for (const file of [macro, import.meta.filename, join(here, 'engine/layout.blood'), join(here, 'engine/package.blood')]) hash.update(await readFile(file))
+  for (const file of [macro, import.meta.filename]) hash.update(await readFile(file))
+  const engine = join(here, 'engine')
+  for (const file of (await readdir(engine)).filter(f => f.endsWith('.blood')).sort()) {
+    hash.update(file).update(await readFile(join(engine, file)))
+  }
   const dir = join(cache, hash.digest('hex'))
   const plugin = path => ['-load-plugin-library', join(path, 'libPreviewMacros.so')]
   if (!existsSync(dir)) {
@@ -50,7 +54,7 @@ async function runtime() {
     try {
       await run(swift, ['-I', host, '-L', host, '-Xlinker', '-rpath', '-Xlinker', host,
         '-emit-library', '-module-name', 'PreviewMacros', macro, '-o', join(tmp, 'libPreviewMacros.so')])
-      await run(blood, ['build', 'surface', '--target', 'wasm32-unknown', '--emit', 'cdylib', '-o', join(tmp, 'engine.wasm')], join(here, 'engine'))
+      await run(blood, ['build', 'surface', '--target', 'wasm32-unknown', '--emit', 'cdylib', '-o', join(tmp, 'engine.wasm')], engine)
       await writeFile(join(tmp, 'imports'), imports.join('\n') + '\n')
       await run(swift, [...flags, ...plugin(tmp), '-module-name', 'SwiftUI', '-emit-module', '-emit-module-path', join(tmp, 'SwiftUI.swiftmodule'),
         '-emit-object', ...sources, '-o', join(tmp, 'SwiftUI.o')])

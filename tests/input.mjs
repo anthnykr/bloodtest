@@ -87,8 +87,17 @@ struct InputView: View {
       day.value = ''
       day.dispatchEvent(new Event('input'))
       day.blur()
-      return { texts: preview.inspect().texts, day: day.value }
+      // Both controls send a numeric range. Only a slider paints a track;
+      // the date field keeps its filled background above the center line.
+      const { texts, controls } = preview.inspect()
+      const ctx = document.querySelector('#canvas').getContext('2d')
+      const field = role => {
+        const c = controls.find(c => c.role === role)
+        return [...ctx.getImageData((c.x + c.width/2)*2, (c.y + 5)*2, 1, 1).data]
+      }
+      return { texts, day: day.value, dateBackground: field('date'), sliderBackground: field('slider') }
     })
+    assert.notDeepEqual(native.dateBackground, native.sliderBackground)
     assert.ok(native.texts.includes('Level: 8'))
     assert.equal(native.day, '2024-03-05')
     assert.ok((await fill('Level', '5.7')).texts.includes('Level: 6'))

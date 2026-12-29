@@ -1,0 +1,320 @@
+namespace surface
+
+// Ranges are UTF-16 offsets into the original string. The browser shapes
+// whole runs for system fonts, other scripts, combining marks and bidi text.
+priv extern service TextCanvas {
+    fn measure(start: u32, end: u32, ellipsis: bool) -> f64 = "canvas_text_measure"
+    fn lines(ranges: [u32], width: f64, height: f64) = "canvas_text_lines"
+    fn fill(start: u32, end: u32, ellipsis: bool, x: f64, y: f64) = "canvas_text_fill"
+    fn glyph(c: u16, bold: bool, origin: f64, baseline: f64, em: f64, center: f64, width: f64) = "canvas_text_glyph"
+    fn path(c: u16, bold: bool, data: [u8], dx: f64, dy: f64, sx: f64, sy: f64) = "canvas_text_path"
+}
+
+// Each semantic style has a separate Dynamic Type curve. The fourth column
+// (large) identifies its base size. Explicit point sizes bypass this lookup.
+priv const TYPE_POINTS: [[u8; 12]; 10] = [
+    [31,32,33,34,36,38,40,44,48,52,56,60],
+    [25,26,27,28,30,32,34,38,43,48,53,58],
+    [19,20,21,22,24,26,28,34,39,44,50,56],
+    [17,18,19,20,22,24,26,31,37,43,49,55],
+    [14,15,16,17,19,21,23,28,33,40,47,53],
+    [13,14,15,16,18,20,22,26,32,38,44,51],
+    [12,13,14,15,17,19,21,25,30,36,42,49],
+    [12,12,12,13,15,17,19,23,27,33,38,44],
+    [11,11,11,12,14,16,18,22,26,32,37,43],
+    [11,11,11,11,13,15,17,20,24,29,34,40],
+]
+
+@export("text_size")
+pub fn text_size(size: f64, category: u32) -> f64 {
+    if category < 12 {
+        for curve in TYPE_POINTS {
+            if curve[3].to_f64() == size { return curve[category.to_u64()].to_f64() }
+        }
+    }
+    size
+}
+
+// Advances for printable ASCII (space through ~), in thousandths of an em.
+// Measured with NSFont and UIFont at text and display sizes.
+priv const BODY_WIDTHS: [u16; 95] = [
+    256,286,452,604,604,900,686,271,356,356,446,604,271,446,271,279,
+    604,438,578,602,618,593,611,544,613,611,271,271,604,604,604,487,
+    893,648,632,690,701,570,547,721,717,242,513,633,542,849,717,746,
+    610,746,628,612,608,712,648,942,653,630,636,356,279,356,604,558,
+    475,526,589,534,589,546,336,584,563,222,221,518,228,845,558,565,
+    585,584,355,498,338,558,517,749,499,518,514,356,233,356,604,
+]
+priv const DISPLAY_WIDTHS: [u16; 95] = [
+    226,277,423,608,608,842,678,264,337,337,419,608,237,438,237,283,
+    610,446,574,599,613,591,619,550,608,619,237,237,608,608,608,493,
+    884,643,617,691,690,562,538,715,709,234,505,615,534,841,709,740,
+    592,740,612,603,594,705,641,934,645,622,627,337,283,337,608,541,
+    496,514,569,516,569,527,318,564,551,215,214,500,216,821,541,546,
+    565,564,328,480,317,541,498,730,482,500,487,337,225,337,608,
+]
+priv const SEMIBOLD_WIDTHS: [u16; 95] = [
+    241,314,510,631,631,970,707,304,386,386,454,631,304,454,304,298,
+    639,469,603,628,646,621,641,566,648,641,304,304,631,631,631,515,
+    898,686,655,707,714,587,563,730,743,274,553,665,559,869,733,756,
+    634,756,654,636,625,726,678,969,685,663,645,386,298,386,631,586,
+    475,550,612,552,612,565,366,607,591,247,247,555,254,884,586,584,
+    608,608,390,525,369,586,542,795,535,552,531,386,259,386,631,
+]
+priv const TITLE_WIDTHS: [u16; 95] = [
+    214,323,497,642,647,947,710,295,392,392,454,647,280,450,280,306,
+    658,483,610,637,654,631,655,576,658,655,280,280,647,647,647,533,
+    894,699,653,714,711,584,560,731,743,278,567,668,556,871,728,757,
+    632,757,654,640,618,721,687,974,694,674,640,392,306,392,647,588,
+    488,555,611,553,610,565,369,606,595,251,251,556,255,884,588,583,
+    607,607,386,527,371,588,542,805,541,555,522,392,257,392,647,
+]
+priv const BOLD_WIDTHS: [u16; 95] = [
+    209,327,467,650,658,901,713,281,393,393,460,658,252,452,252,314,
+    667,491,614,641,659,636,663,583,660,663,252,252,658,658,658,545,
+    899,703,651,723,711,584,559,738,741,276,569,664,554,872,726,764,
+    629,763,651,642,613,719,689,977,697,676,642,393,314,393,658,587,
+    511,558,608,556,607,566,367,604,595,252,251,549,253,875,587,584,
+    604,604,375,526,366,587,539,801,539,550,516,393,253,393,658,
+]
+
+@derive(Copy)
+priv struct TextFont { size: f64, weight: f64, optical: f64, simple: bool }
+
+priv fn text_font(size: f64, weight: f64, simple: bool) -> TextFont {
+    let t = if weight >= 600.0 { (size - 22.0) / 6.0 } else { (size - 17.0) / 5.0 }
+    TextFont { size, weight, optical: std.num.clamp(t, 0.0, 1.0), simple }
+}
+
+// The line breaker and the painter must use identical pair adjustments.
+priv fn TextFont.advance(font: TextFont, c: u16, next: u16) -> f64 {
+    let i = (c - 32).to_u64()
+    let bold = font.weight >= 600.0
+    let body = if font.weight == 600.0 { SEMIBOLD_WIDTHS[i] } else if bold { TITLE_WIDTHS[i] } else { BODY_WIDTHS[i] }
+    let display = if bold { BOLD_WIDTHS[i] } else { DISPLAY_WIDTHS[i] }
+    let t = font.optical
+    let units = body.to_f64() * (1.0 - t) + display.to_f64() * t
+    let diagonal = c is 'v' | 'w' | 'x' | 'y'
+    if diagonal && next is '.' | ',' { units -= 72.0 }
+    else if c is 'a' | 'v' | 'h' | 'm' | 'o' | 'n' && next is 'v' | 'y' { units -= 20.0 - 13.0*t }
+    else if next is 'c' | 'd' | 'e' | 'g' | 'o' | 'q' {
+        if diagonal { units -= 20.0 }
+        if c is 'r' | 'R' { units -= 15.0 + 6.0*t }
+        if c == 't' { units -= 7.0 + 5.0*t }
+    } else if c == 'e' && next is 'x' | 'v' | 'y' { units -= 16.0 }
+    else if c == 'r' && next is 't' | 'm' | 'n' | 'p' { units += 10.0 }
+    else if c == 's' && next == 't' { units -= 5.0 }
+    else if c == 'l' && next == 'y' { units += 10.0 }
+    units * font.size / 1000.0
+}
+
+priv fn TextFont.width(font: TextFont, text: [u16], start: u64, end: u64, ellipsis: bool) -> f64 needs { TextCanvas } {
+    if !font.simple { return TextCanvas.measure(start.to_u32(), end.to_u32(), ellipsis) }
+    let width = 0.0
+    for i in start..end {
+        width += font.advance(text[i], if i+1 < end { text[i+1] } else { 0 })
+    }
+    if ellipsis { width += TextCanvas.measure(0, 0, true) }
+    width
+}
+
+// ECMAScript whitespace. A forced break (or a truncation) always consumes
+// an entire code point, even though line ranges use UTF-16 code units.
+priv fn text_space(c: u16) -> bool {
+    (c >= 9 && c <= 13) || (c >= 0x2000 && c <= 0x200a) ||
+        c is 32 | 0xa0 | 0x1680 | 0x2028 | 0x2029 | 0x202f | 0x205f | 0x3000 | 0xfeff
+}
+
+priv fn text_pair(a: u16, b: u16) -> bool {
+    a >= 0xd800 && a <= 0xdbff && b >= 0xdc00 && b <= 0xdfff
+}
+
+priv fn wrap_paragraph(font: TextFont, text: [u16], start: u64, end: u64, width: f64, mut lines: Vec<u32>) needs { TextCanvas } {
+    let line = start
+    let word = start
+    let space = false
+    while word < end || !space {
+        let stop = word
+        while stop < end && text_space(text[stop]) == space { stop += 1 }
+        if line < word && font.width(text, line, stop, false) > width {
+            let trimmed = word
+            while trimmed > line && text_space(text[trimmed-1]) { trimmed -= 1 }
+            lines.push(line.to_u32()); lines.push(trimmed.to_u32())
+            line = if space { stop } else { word }
+        }
+        if line < stop && font.width(text, word, stop, false) > width {
+            let i = word
+            while i < stop {
+                let next = if i+1 < stop && text_pair(text[i], text[i+1]) { i+2 } else { i+1 }
+                if line < i && font.width(text, line, next, false) > width {
+                    lines.push(line.to_u32()); lines.push(i.to_u32())
+                    line = i
+                }
+                i = next
+            }
+        }
+        word = stop
+        space = !space
+    }
+    if line < end || start == end { lines.push(line.to_u32()); lines.push(end.to_u32()) }
+}
+
+// UIFont: 1950 units above and 494 below the baseline. Round the combined
+// height up to a display pixel, not each half independently.
+priv fn line_height(size: f64) -> f64 { (size * (1950.0 + 494.0) / 2048.0 * 3.0).ceil() / 3.0 }
+
+@export("text_layout")
+pub fn text_layout(text: [u16], size: f64, weight: f64, simple: bool, limit: f64, width: f64) -> f64 needs { TextCanvas } {
+    let font = text_font(size, weight, simple)
+    let lines: Vec<u32> = []
+    let widest = 0.0
+    let start: u64 = 0
+    for end in 0..=text.len() {
+        if end < text.len() && text[end] != '\n' { continue }
+        if width < 0.0 {
+            widest = std.num.max(widest, font.width(text, start, end, false))
+            lines.push(start.to_u32()); lines.push(end.to_u32())
+        } else {
+            wrap_paragraph(font, text, start, end, width, mut lines)
+        }
+        start = end+1
+    }
+    let height = line_height(size)
+    TextCanvas.lines(lines, (widest * 3.0).ceil() / 3.0, height)
+    height * std.num.min((lines.len()/2).to_f64(), limit)
+}
+
+// Text and system controls snap to the 3× phone grid before downsampling.
+priv fn snap_text(value: f64) -> f64 {
+    let x = value * 3.0 + 0.0000001
+    if x < 0.0 && x >= -0.5 { return -0.0 }
+    let base = x.floor()
+    if x - base < 0.5 { base / 3.0 } else { (base + 1.0) / 3.0 }
+}
+
+priv fn paint_letters(font: TextFont, text: [u16], ellipsis: bool, left: f64, x: f64, baseline: f64) needs { TextCanvas } {
+    let cursor = snap_text(left + x) - left
+    let bold = font.weight >= 600.0
+    let em = font.size / 1000.0
+    for i in 0..text.len() {
+        let c = text[i]
+        if c != ' ' {
+            let width = font.advance(c, 0)
+            let index = (c-32).to_u64()
+            let nominal = if bold { BOLD_WIDTHS[index] } else { BODY_WIDTHS[index] }
+            let tracking = width - nominal.to_f64() * em
+            let origin = ((left + cursor) * 3.0 + 0.0000001).floor() / 3.0 - left
+            TextCanvas.glyph(c, bold, origin + tracking/2.0, baseline, em, cursor + width/2.0, width)
+        }
+        cursor += font.advance(c, if i+1 < text.len() { text[i+1] } else { 0 })
+    }
+    if ellipsis {
+        let width = TextCanvas.measure(0, 0, true)
+        TextCanvas.glyph(0x2026, bold, 0.0, baseline, em, cursor + width/2.0, width)
+    }
+}
+
+@export("text_draw")
+pub fn text_draw(text: [u16], lines: [u32], size: f64, weight: f64, simple: bool, limit: f64,
+                 align: f64, kind: u32, left: f64, top: f64, x: f64, y: f64, w: f64, h: f64) needs { TextCanvas } {
+    let font = text_font(size, weight, simple)
+    let total = lines.len()/2
+    let count = if limit < 0.0 { std.num.max(0.0, total.to_f64() + limit).to_u64() }
+        else { std.num.min(total.to_f64(), limit).to_u64() }
+    for i in 0..count {
+        let start = lines[i*2].to_u64()
+        let end = lines[i*2+1].to_u64()
+        let ellipsis = i+1 == count && count < total
+        if ellipsis {
+            while end > start && font.width(text, start, end, true) > w {
+                end -= 1
+                if end > start && text_pair(text[end-1], text[end]) { end -= 1 }
+            }
+        }
+        let origin = x + (w - font.width(text, start, end, ellipsis)) * align / 2.0
+        let center = y + (i.to_f64() + 0.5)*h/count.to_f64()
+        // Keep the line origin aligned with its enclosing clip. Rounding the
+        // entire line box shifts a centered line when its height is odd.
+        let baseline = if kind == 7 { snap_text(top + center + size * 0.373) - top }
+            else { center - line_height(size)/2.0 + snap_text(size * 1950.0 / 2048.0) }
+        if simple { paint_letters(font, text[start..end], ellipsis, left, origin, baseline) }
+        else { TextCanvas.fill(start.to_u32(), end.to_u32(), ellipsis, origin, baseline) }
+    }
+}
+
+// Geometric Latin fallback in thousandths of an em, positive y up. Share
+// bowls and shoulders across letters; leave other forms to the local font.
+priv fn text_oval(x: f64, y: f64, w: f64, h: f64, k: f64) -> str {
+    let a = w/2.0
+    let b = h/2.0
+    let u = a*k
+    let v = b*k
+    "M$x ${y+b}c0 $v ${a-u} $b $a ${b}s$a ${v-b} $a ${-b} s${u-a} ${-b} ${-a} ${-b}s${-a} ${b-v} ${-a} ${b}Z"
+}
+
+priv fn text_round(w: f64, h: f64, stem: f64, bar: f64) -> str {
+    let outer = text_oval(0.0, 0.0, w, h, 0.59)
+    let inner = text_oval(stem, bar, w-2.0*stem, h-2.0*bar, 0.575)
+    "$outer$inner"
+}
+
+@export("text_face")
+pub fn text_face(bold: bool) needs { TextCanvas } {
+    let stem = if bold { 143.0 } else { 85.0 }
+    let bar = if bold { 110.0 } else { 74.0 }
+    let dot = if bold { 157.0 } else { 116.0 }
+    let shoulder = if bold { 523.0 } else { 526.0 }
+    let arch = if bold {
+        "M0 0V523H138V438H142Q187 534 309 534C423 534 486 463 486 340V0H343V310C343 381 309 419 243 419C182 419 143 373 143 304V0Z"
+    } else {
+        "M0 0V526H81V444H84Q127 536 245 536C364 536 430 464 430 342V0H345V327Q345 461 221 461C141 461 85 400 85 313V0Z"
+    }
+    let hook = if bold {
+        "M70 144V423H0V523H70V651H214V523H313V423H214V162Q214 94 280 94H313V-4Q287 -11 234 -11C120 -11 70 36 70 144Z"
+    } else {
+        "M78 132V455H0V526H78V663H163V526H286V455H163V145Q163 69 244 69H286V1Q259 -4 218 -4Q78 -4 78 132Z"
+    }
+    let cap = if bold { 59.0 } else { 90.0 }
+    let ascender = if bold { 50.0 } else { 84.0 }
+    let period = text_oval(0.0, 0.0, dot, dot, 0.59)
+    let tittle = text_oval((stem-dot)/2.0, if bold { 584.0 } else { 625.0 }, dot, dot, 0.59)
+    TextCanvas.path('O', bold, text_round(if bold { 680.0 } else { 646.0 }, 730.0, stem+4.0, bar+8.0), if bold { 36.0 } else { 63.0 }, -12.0, 1.0, 1.0)
+    TextCanvas.path('0', bold, text_round(if bold { 575.0 } else { 508.0 }, 730.0, stem+6.0, bar+7.0), if bold { 41.0 } else { 60.0 }, -12.0, 1.0, 1.0)
+    TextCanvas.path('o', bold, text_round(if bold { 519.0 } else { 485.0 }, 545.0, stem+2.0, bar+2.0), if bold { 27.0 } else { 53.0 }, -11.0, 1.0, 1.0)
+    TextCanvas.path('n', bold, arch, if bold { 46.0 } else { 79.0 }, 0.0, 1.0, 1.0)
+    TextCanvas.path('u', bold, arch, if bold { 530.0 } else { 504.0 }, shoulder, -1.0, -1.0)
+    TextCanvas.path('h', bold, "${arch}M0 ${shoulder}V706h${stem}V${shoulder}Z", ascender, 0.0, 1.0, 1.0)
+    TextCanvas.path('t', bold, hook, if bold { 11.0 } else { 29.0 }, 0.0, 1.0, 1.0)
+    TextCanvas.path('.', bold, period, if bold { 41.0 } else { 90.0 }, -8.0, 1.0, 1.0)
+    TextCanvas.path(':', bold, "$period${text_oval(0.0,348.0,dot,dot,0.59)}", if bold { 42.0 } else { 90.0 }, -10.0, 1.0, 1.0)
+    TextCanvas.path('i', bold, "M0 0V525h${stem}V0Z$tittle", if bold { 49.0 } else { 81.0 }, 0.0, 1.0, 1.0)
+    TextCanvas.path('l', bold, "M0 0V${if bold { 705u16 } else { 735u16 }}h${stem}V0Z", ascender, 0.0, 1.0, 1.0)
+    TextCanvas.path('I', bold, "M0 0V705h${stem+3.0}V0Z", cap, 0.0, 1.0, 1.0)
+    TextCanvas.path('L', bold, "M0 0V705h${stem+3.0}V${bar+5.0}H430V0Z", cap, 0.0, 1.0, 1.0)
+    if bold {
+        let bowl = "M0 0V523H142V434H145Q191 534 310 534C441 534 522 433 522 262S441 -10 310 -10Q194 -10 147 84H143V0Z${text_oval(142.0,105.0,233.0,314.0,0.59)}"
+        let b = "${bowl}M0 523V705H143V523Z"
+        let p = "${bowl}M0 0V-170H143V0Z"
+        TextCanvas.path('b', bold, b, 49.0, 0.0, 1.0, 1.0)
+        TextCanvas.path('d', bold, b, 550.0, 0.0, -1.0, 1.0)
+        TextCanvas.path('p', bold, p, 50.0, 0.0, 1.0, 1.0)
+        TextCanvas.path('q', bold, p, 550.0, 0.0, -1.0, 1.0)
+        TextCanvas.path('r', bold, "M0 0V523H138V429H142Q171 535 260 535L310 531V401Q289 409 247 409Q143 409 143 292V0Z", 48.0, 0.0, 1.0, 1.0)
+        TextCanvas.path('s', bold, "M12 369C12 471 100 534 234 534Q447 534 462 367H330Q321 434 232 434Q150 434 150 382Q150 344 220 329L316 309Q471 278 471 158C471 55 377 -11 238 -11Q19 -11 2 158H141Q154 88 241 88Q330 88 330 142Q330 179 266 193L171 213Q12 245 12 369Z", 26.0, 0.0, 1.0, 1.0)
+        TextCanvas.path('C', bold, "M644 456H500C485 543 420 592 330 592C218 592 150 501 150 352S218 113 330 113C420 113 486 163 501 249H644C628 91 507 -12 329 -12C126 -12 0 126 0 352S126 717 329 717C503 717 630 609 644 456Z", 36.0, 0.0, 1.0, 1.0)
+    } else {
+        TextCanvas.path('s', bold, "M8 385C8 474 93 536 208 536C321 536 402 479 409 389H327Q311 465 207 465C141 465 94 434 94 389Q94 335 180 314L265 294Q418 260 418 154C418 57 332 -10 206 -10C88 -10 8 48 0 138H86Q104 60 210 60C282 60 332 93 332 142Q332 199 253 217L158 240Q8 275 8 385Z", 52.0, 0.0, 1.0, 1.0)
+        TextCanvas.path('m', bold, "M0 0V526H81V444H84Q124 536 227 536Q339 536 376 435H380Q432 536 547 536Q718 536 718 353V0H633V334Q633 461 516 461Q389 461 389 312V0H304V344Q304 461 196 461Q85 461 85 311V0Z", 79.0, 0.0, 1.0, 1.0)
+        TextCanvas.path('D', bold, "M0 0V705H237C450 705 574 579 574 353S450 0 237 0ZM88 79H230C394 79 484 174 484 353S394 626 230 626H88Z", 90.0, 0.0, 1.0, 1.0)
+        TextCanvas.path('r', bold, "M0 0V526H80V440H84Q123 536 233 536L276 532V449Q252 456 222 456C139 456 85 398 85 309V0Z", 79.0, 0.0, 1.0, 1.0)
+        TextCanvas.path('c', bold, "M462 363H378Q354 462 238 462C141 462 86 386 86 263S141 64 238 64Q353 64 378 160H462C443 56 362 -10 238 -10C92 -10 0 96 0 263S92 536 238 536C360 536 447 462 462 363Z", 53.0, 0.0, 1.0, 1.0)
+        TextCanvas.path('e', bold, "M466 244H86C87 130 148 64 246 64Q348 64 376 139H460C441 49 355 -10 244 -10C92 -10 0 94 0 263S94 536 238 536C380 536 466 438 466 278ZM86 313H379Q370 463 237 463Q105 463 86 313Z", 53.0, 0.0, 1.0, 1.0)
+        let bowl = "M0 0V526H81V441H85Q135 536 254 536C393 536 478 431 478 263S393 -10 254 -10Q135 -10 88 83H85V0Z${text_oval(84.0,65.0,307.0,396.0,0.59)}"
+        let b = "${bowl}M0 526V735H85V526Z"
+        let p = "${bowl}M0 0V-176H85V0Z"
+        TextCanvas.path('b', bold, b, 84.0, 0.0, 1.0, 1.0)
+        TextCanvas.path('d', bold, b, 531.0, 0.0, -1.0, 1.0)
+        TextCanvas.path('p', bold, p, 79.0, 0.0, 1.0, 1.0)
+        TextCanvas.path('q', bold, p, 531.0, 0.0, -1.0, 1.0)
+    }
+}

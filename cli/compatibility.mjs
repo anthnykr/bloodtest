@@ -5,14 +5,13 @@ export function compatibility() {
   const dir = new URL('../SwiftUI/', import.meta.url)
   const source = readdirSync(dir).filter(f => f.endsWith('.swift')).map(f => readFileSync(new URL(f, dir), 'utf8')).join('\n')
     .replace(/@_cdecl\([^)]*\)\s*public func \w+/g, '')
-  const host = readFileSync(new URL('../web/host.js', import.meta.url), 'utf8')
-  const drawings = host.slice(host.indexOf('const symbols ='), host.indexOf('const assets ='))
+  const drawings = readFileSync(new URL('../engine/symbols.blood', import.meta.url), 'utf8')
   const names = pattern => [...new Set([...source.matchAll(pattern)].map(m => m[1]).filter(n => !n.startsWith('_')))].sort()
   return {
     schema: 1, runtime: 'swift-wasm',
     types: names(/\bpublic (?:final )?(?:class|enum|struct|protocol|typealias|macro) (\w+)/g),
     functions: names(/\bpublic (?:static )?(?:mutating )?func `?(\w+)/g),
-    symbols: [...drawings.matchAll(/'?([\w.]+)'?:\s*'M/g)].map(m => m[1]).sort(),
+    symbols: [...drawings.matchAll(/"([\w.]+)"\s*=>\s*"M/g)].map(m => m[1]).sort(),
     symbolVariants: ['.fill', '.circle', '.square', '.circle.fill', '.square.fill'],
     actions: ['inspect','tap','hold','drag','fill','scroll','pinch','rotate','theme','type-size','device','freeze','advance','resume','snapshot','restore','screenshot','replay'],
     limitations: ['Partial SwiftUI overloads and rendering', 'Browser CORS applies', 'No Apple SDK binaries or native signing'],

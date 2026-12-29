@@ -1,0 +1,218 @@
+namespace surface
+
+// The host keeps pointer event times and the pressure at the last reversal.
+@export("glass_press")
+pub fn glass_press(mut sample: [f64], elapsed: f64, down: bool, from: f64) -> bool {
+    let duration = if down { 95.0 } else { 210.0 }
+    let target = if down { 1.0 } else { 0.0 }
+    let t = (elapsed / duration).clamp(0.0, 1.0)
+    sample[0] = target + (from - target) * (1.0 - t).pow(3.0)
+    t < 1.0
+}
+
+// Use the same scaled norm as Math.hypot: a one-ulp difference can break
+// ties between equally close transition targets at the spacing boundary.
+priv fn glass_distance(x: f64, y: f64) -> f64 {
+    let large = x.abs().max(y.abs())
+    if large == 0.0 { return 0.0 }
+    let ratio = x.abs().min(y.abs()) / large
+    large * (1.0 + ratio * ratio).sqrt()
+}
+
+// Each lens keeps its original frame and whether it's a stable target. The
+// host reuses the tail of the buffer for just the current ancestor chain.
+priv const LENS: u64 = 5
+priv const ANCESTOR: u64 = 15
+
+priv fn attract(mut data: [f64], end: u64, i: u64, root: u64, spacing: f64) {
+    let w = data[i + 2]
+    let h = data[i + 3]
+    let scale = data[root + 7]
+    if w == 0.0 || h == 0.0 || scale == 1.0 { return }
+    let closest = std.f64.INFINITY
+    let j = LENS
+    while j < end {
+        if j != i && data[j + 4] != 0.0 {
+            let dx = data[j] + data[j + 2] * 0.5 - data[i] - w * 0.5
+            let dy = data[j + 1] + data[j + 3] * 0.5 - data[i + 1] - h * 0.5
+            let gx = (dx.abs() - (w + data[j + 2]) * 0.5).max(0.0)
+            let gy = (dy.abs() - (h + data[j + 3]) * 0.5).max(0.0)
+            let gap = glass_distance(gx, gy)
+            if gap <= spacing && gap < closest {
+                closest = gap
+                data[root + 5] = dx / w * (1.0 - scale)
+                data[root + 6] = dy / h * (1.0 - scale)
+            }
+        }
+        j += LENS
+    }
+}
+
+// Ancestor record: opacity, frame, effect (dx, dy, scale, alpha, u, v),
+// matched frame. Missing scale or matched x is NaN. Compositor boundaries
+// stay in the browser, so the remaining transforms are axis aligned.
+@export("glass_lens")
+pub fn glass_lens(mut data: [f64], count: u32, index: u32, root: u32, spacing: f64, disabled: bool) {
+    let i = (index.to_u64() + 1) * LENS
+    let a = (count.to_u64() + 1) * LENS
+    if root != 0 { attract(mut data, a, i, root.to_u64(), spacing) }
+    // Chromium composes 2D DOMMatrix scales and translations in f32, then
+    // applies the matrix to the original point in f64. Match both roundings.
+    let sx: f32 = 1.0
+    let sy: f32 = 1.0
+    let x: f32 = 0.0
+    let y: f32 = 0.0
+    let alpha = if disabled { 0.48 } else { 1.0 }
+    while a < data.len() {
+        alpha *= data[a]
+        let ax = data[a + 1]
+        let ay = data[a + 2]
+        let aw = data[a + 3]
+        let ah = data[a + 4]
+        let scale = data[a + 7]
+        if !scale.is_nan() {
+            let u = data[a + 9]
+            let v = data[a + 10]
+            x += sx * (ax + (u + data[a + 5]) * aw).to_f32()
+            y += sy * (ay + (v + data[a + 6]) * ah).to_f32()
+            sx *= scale.to_f32()
+            sy *= scale.to_f32()
+            x += sx * (-ax - u * aw).to_f32()
+            y += sy * (-ay - v * ah).to_f32()
+            alpha *= data[a + 8]
+        }
+        if !data[a + 11].is_nan() {
+            x += sx * data[a + 11].to_f32()
+            y += sy * data[a + 12].to_f32()
+            if aw != 0.0 { sx *= (data[a + 13] / aw).to_f32() }
+            if ah != 0.0 { sy *= (data[a + 14] / ah).to_f32() }
+            x -= sx * ax.to_f32()
+            y -= sy * ay.to_f32()
+        }
+        a += ANCESTOR
+    }
+    data[0] = sx.to_f64() * data[i] + x.to_f64()
+    data[1] = sy.to_f64() * data[i + 1] + y.to_f64()
+    data[2] = sx.to_f64() * data[i + 2]
+    data[3] = sy.to_f64() * data[i + 3]
+    data[4] = alpha
+}
+
+// Patch header: origin in points, size in pixels, local pointer. Each shape
+// starts with frame, alpha, radius, ellipse, kind, interactive, union, tint,
+// material. After merging, reuse the last four slots for the shader box.
+priv const PATCH: u64 = 6
+priv const SHAPE: u64 = 12
+
+priv fn merge_glass(mut shapes: [f64], i: u64) {
+    let j = PATCH
+    while j < i {
+        if shapes[j + 9] == shapes[i + 9] && shapes[j + 10] == shapes[i + 10] && shapes[j + 11] == shapes[i + 11] &&
+            shapes[j + 5] == shapes[i + 5] && shapes[j + 6] == shapes[i + 6] {
+            let right = (shapes[j] + shapes[j + 2]).max(shapes[i] + shapes[i + 2])
+            let bottom = (shapes[j + 1] + shapes[j + 3]).max(shapes[i + 1] + shapes[i + 3])
+            shapes[j] = shapes[j].min(shapes[i])
+            shapes[j + 1] = shapes[j + 1].min(shapes[i + 1])
+            shapes[j + 2] = right - shapes[j]
+            shapes[j + 3] = bottom - shapes[j + 1]
+            shapes[i + 4] = 0.0
+            return
+        }
+        j += SHAPE
+    }
+}
+
+@export("glass_shapes")
+pub fn glass_shapes(mut shapes: [f64], px: f64, py: f64, pressure: f64) {
+    let i = PATCH
+    while i < shapes.len() {
+        if shapes[i + 9] != 0.0 { merge_glass(mut shapes, i) }
+        i += SHAPE
+    }
+    let left = std.f64.INFINITY
+    let top = std.f64.INFINITY
+    let right = std.f64.NEG_INFINITY
+    let bottom = std.f64.NEG_INFINITY
+    i = PATCH
+    while i < shapes.len() {
+        let w = shapes[i + 2]
+        let h = shapes[i + 3]
+        if !(w > 0.0 && h > 0.0 && shapes[i + 4] > 0.0) {
+            shapes[i + 4] = 0.0
+            i += SHAPE
+            continue
+        }
+        let side = w.min(h)
+        let radius = if shapes[i + 7] == 6.0 { -2.0 } else { shapes[i + 5] }
+        if radius == -1.0 {
+            shapes[i] += (w - side) * 0.5
+            shapes[i + 1] += (h - side) * 0.5
+            w = side
+            h = side
+        }
+        if shapes[i + 6] != 0.0 { radius = -1.0 }
+        else if radius < 0.0 { radius = side * 0.5 }
+        else { radius = radius.min(side * 0.5) }
+        let dx = px - shapes[i] - w * 0.5
+        let dy = py - shapes[i + 1] - h * 0.5
+        let glow = shapes[i + 8] != 0.0 && dx.abs() <= w * 0.5 && dy.abs() <= h * 0.5
+        let press = if glow { pressure } else { 0.0 }
+        let scale = 1.0 + 0.07 * press
+        shapes[i] += (dx * 0.08 - w * 0.035) * press
+        shapes[i + 1] += (dy * 0.08 - h * 0.035) * press
+        shapes[i + 2] = w * scale
+        shapes[i + 3] = h * scale
+        shapes[i + 5] = if radius > 0.0 { radius * scale } else { radius }
+        shapes[i + 6] = if glow { 1.0 } else { 0.0 }
+        left = left.min(shapes[i])
+        top = top.min(shapes[i + 1])
+        right = right.max(shapes[i] + shapes[i + 2])
+        bottom = bottom.max(shapes[i + 1] + shapes[i + 3])
+        i += SHAPE
+    }
+    // Pad the backdrop by the shader's shadow falloff in points.
+    shapes[0] = (left - 26.0).floor()
+    shapes[1] = (top - 26.0).floor()
+    shapes[2] = (right - shapes[0] + 26.0).ceil() * 2.0
+    shapes[3] = (bottom - shapes[1] + 26.0).ceil() * 2.0
+    shapes[4] = px - shapes[0]
+    shapes[5] = py - shapes[1]
+    i = PATCH
+    while i < shapes.len() {
+        shapes[i + 10] = shapes[i + 2] * 0.5
+        shapes[i + 11] = shapes[i + 3] * 0.5
+        shapes[i + 8] = shapes[i] + shapes[i + 10] - shapes[0]
+        shapes[i + 9] = shapes[i + 1] + shapes[i + 11] - shapes[1]
+        i += SHAPE
+    }
+}
+
+priv extern service Glass {
+    fn bridge(index: u32, x: f64, y: f64, angle: f64, distance: f64, radius: f64, near: f64, far: f64, waist: f64) = "canvas_glass_bridge"
+}
+
+// Without WebGL, join nearby round lenses with a tapered Bézier neck.
+@export("glass_bridges")
+pub fn glass_bridges(shapes: [f64], spacing: f64) needs { Glass } {
+    let i = PATCH
+    while i < shapes.len() {
+        if shapes[i + 4] == 0.0 { i += SHAPE; continue }
+        let j = i + SHAPE
+        while j < shapes.len() {
+            let radius = shapes[i + 5].min(shapes[j + 5])
+            if shapes[j + 4] > 0.0 && radius > 0.0 {
+                let dx = shapes[j] + shapes[j + 10] - shapes[i] - shapes[i + 10]
+                let dy = shapes[j + 1] + shapes[j + 11] - shapes[i + 1] - shapes[i + 11]
+                let distance = glass_distance(dx, dy)
+                let gap = distance - shapes[i + 5] - shapes[j + 5]
+                if gap >= 0.0 && gap < spacing {
+                    let r = radius * (1.0 - gap / spacing).sqrt()
+                    Glass.bridge(((i - PATCH) / SHAPE).to_u32(), shapes[i] + shapes[i + 10], shapes[i + 1] + shapes[i + 11],
+                        dy.atan2(dx) * 180.0 / std.f64.PI, distance, r, distance * 0.45, distance * 0.55, r * 0.2)
+                }
+            }
+            j += SHAPE
+        }
+        i += SHAPE
+    }
+}

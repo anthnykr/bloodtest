@@ -123,12 +123,8 @@ function glassProgram() {
     swatch.fillRect(0,0,1,1)
     return Array.from(swatch.getImageData(0,0,1,1).data, v => v/255)
   }
-  return (ctx, shapes, gap, pointer) => {
-    const padding = 26 // Shadow falloff in points.
-    const x = Math.floor(Math.min(...shapes.map(s => s.x)) - padding)
-    const y = Math.floor(Math.min(...shapes.map(s => s.y)) - padding)
-    const w = Math.ceil(Math.max(...shapes.map(s => s.x+s.w)) - x + padding) * 2
-    const h = Math.ceil(Math.max(...shapes.map(s => s.y+s.h)) - y + padding) * 2
+  return (ctx, shapes, gap, patch) => {
+    const [x,y,w,h,px,py] = patch
     if (w > 4096 || h > 4096 || w*h > 8e6 || shapes.length > 32 || gl.isContextLost()) return false
     // Reuse the drawing buffer across differently sized lenses in the same
     // frame. Only upload and composite the current patch of the backdrop.
@@ -147,8 +143,8 @@ function glassProgram() {
     gl.uniform1i(uniform.count, shapes.length)
     gl.uniform1f(uniform.spacing, gap)
     gl.uniform1f(uniform.night, Number(dark))
-    gl.uniform3f(uniform.pointer, pointer.x-x, pointer.y-y, glassPointer.press)
-    gl.uniform4fv(uniform.boxes, shapes.flatMap(s => [s.x+s.w/2-x,s.y+s.h/2-y,s.w/2,s.h/2]))
+    gl.uniform3f(uniform.pointer, px, py, glassPointer.press)
+    gl.uniform4fv(uniform.boxes, shapes.flatMap(s => [...patch.subarray(s.box,s.box+4)]))
     gl.uniform4fv(uniform.params, shapes.flatMap(s => [s.radius,Number(s.node.glass === 2),s.glow,s.alpha]))
     gl.uniform4fv(uniform.tints, shapes.flatMap(s => rgba(s.node.glassTint)))
     gl.drawArrays(gl.TRIANGLES, 0, 3)
@@ -180,8 +176,11 @@ function prepareGlass() {
   glassBackend = null
   glassInteractive = glassMoving = false
   const p = glassPointer
-  const t = Math.min(1, Math.max(0, nowMS()-p.time) / (p.down ? 95 : 210))
-  p.press = Number(p.down) + ((p.from ?? 0) - Number(p.down)) * (1-t)**3
+  if (p.from !== undefined) {
+    const sample = engineBuffer(1)
+    glassMoving = !!engine.glass_press(sample.byteOffset, sample.length, nowMS()-p.time, p.down, p.from)
+    p.press = sample[0]
+  }
   const box = row => new Float64Array(engine.memory.buffer, layoutPtr + (row.index*stride + 20)*8, 4)
   const groups = new Map()
   for (const n of rows) {
@@ -209,51 +208,59 @@ function prepareGlass() {
     lens.node.mergedExit = !!group
     if (group) group.lenses.push({ ...lens, exit })
   }
-  for (const group of groups.values()) for (const lens of group.lenses) {
-    const { node:n, chain, frame:[x,y,w,h], root, exit } = lens
-    const effect = exit?.effect ?? root?.effect
-    if (effect && effect[2] !== 1 && w && h) {
-      let closest = Infinity
-      for (const other of group.lenses) {
-        if (other === lens || other.exit || (other.root && other.root.effect[2] !== 1)) continue
-        const [ox,oy,ow,oh] = other.frame
-        const dx = ox+ow/2-x-w/2, dy = oy+oh/2-y-h/2
-        const gap = Math.hypot(Math.max(0,Math.abs(dx)-(w+ow)/2), Math.max(0,Math.abs(dy)-(h+oh)/2))
-        if (gap > group.gap || gap >= closest) continue
-        closest = gap
-        effect[0] = dx/w * (1-effect[2]); effect[1] = dy/h * (1-effect[2])
-      }
+  for (const group of groups.values()) {
+    const { lenses } = group
+    // One result frame, the original target frames, then the ancestors of
+    // one lens. Write back transition offsets before the label is painted.
+    const start = (1 + lenses.length) * 5
+    const depth = lenses.reduce((max, lens) => Math.max(max, lens.chain.length), 1)
+    const data = engineBuffer(start + depth * 15)
+    for (const [i, lens] of lenses.entries()) {
+      data.set(lens.frame, (i+1)*5)
+      data[(i+1)*5+4] = !lens.exit && (!lens.root || lens.root.effect?.[2] === 1)
     }
-    const matrix = new DOMMatrix()
-    let alpha = n.action && n.style.disabled ? .48 : 1
-    for (const a of exit ? [exit] : chain) {
-      alpha *= a.alpha ?? 1
-      if (!a.effect && !a.match) continue
-      const [ax,ay,aw,ah] = exit ? lens.frame : box(a)
-      if (a.effect) {
-        const [dx,dy,scale,opacity,u,v] = a.effect
-        matrix.translateSelf(ax+(u+dx)*aw,ay+(v+dy)*ah).scaleSelf(scale).translateSelf(-ax-u*aw,-ay-v*ah)
-        alpha *= opacity
+    for (const [i, lens] of lenses.entries()) {
+      const { node:n, chain, root, exit } = lens
+      const effect = exit?.effect ?? root?.effect
+      let offset = start, target = 0
+      for (const a of exit ? [exit] : chain) {
+        const match = a.match && matches.get(a.match)
+        if (!a.effect && !match && a.alpha === undefined) continue
+        data[offset] = a.alpha ?? 1
+        data.set(exit ? lens.frame : box(a), offset+1)
+        if (a.effect) {
+          if (a.effect === effect) target = offset
+          data.set(a.effect, offset+5)
+        } else data[offset+7] = NaN
+        if (match) data.set(match, offset+11)
+        else data[offset+11] = NaN
+        offset += 15
       }
-      if (a.match && matches.has(a.match)) {
-        const [tx,ty,tw,th] = matches.get(a.match)
-        matrix.translateSelf(tx,ty).scaleSelf(aw ? tw/aw : 1,ah ? th/ah : 1).translateSelf(-ax,-ay)
+      engine.glass_lens(data.byteOffset, offset, lenses.length, i, target, group.gap, !!(n.action && n.style.disabled))
+      if (target) {
+        effect[0] = data[target+5]
+        effect[1] = data[target+6]
       }
-    }
-    n.grouped = true
-    const point = matrix.transformPoint({x,y})
-    const shape = { node:n, x:point.x, y:point.y, w:w*matrix.a, h:h*matrix.d, alpha }
-    const key = n.style.glassUnion
-    const previous = key && group.shapes.find(s => s.node.style.glassUnion === key && s.node.glass === n.glass &&
-      s.node.glassTint === n.glassTint && s.node.r[6] === n.r[6] && s.node.ellipse === n.ellipse)
-    if (!previous) group.shapes.push(shape)
-    else {
-      const right = Math.max(previous.x+previous.w, shape.x+shape.w), bottom = Math.max(previous.y+previous.h, shape.y+shape.h)
-      previous.x = Math.min(previous.x, shape.x); previous.y = Math.min(previous.y, shape.y)
-      previous.w = right-previous.x; previous.h = bottom-previous.y
+      n.grouped = true
+      const [x,y,w,h,alpha] = data
+      group.shapes.push({ node:n, x,y,w,h,alpha })
     }
   }
-  glassMoving = glassInteractive && t < 1 && p.from !== undefined
+  glassMoving &&= glassInteractive
+}
+
+let glassItems
+const glassPainter = {
+  canvas_glass_bridge(index, x, y, angle, distance, r, near, far, waist) {
+    const bridge = new Path2D()
+    bridge.moveTo(0,-r)
+    bridge.bezierCurveTo(near,-waist,far,-waist,distance,-r)
+    bridge.lineTo(distance,r)
+    bridge.bezierCurveTo(far,waist,near,waist,0,r)
+    bridge.closePath()
+    const paths = glassItems[index].bridges ??= new Path2D()
+    paths.addPath(bridge, new DOMMatrix().translate(x,y).rotate(angle))
+  }
 }
 
 function paintGlass(ctx, n, w, h) {
@@ -267,48 +274,50 @@ function paintGlass(ctx, n, w, h) {
     ctx.globalAlpha = group.opacity
   }
   const pointer = ctx.getTransform().inverse().transformPoint({x:glassPointer.x*2, y:glassPointer.y*2})
-  const shapes = (group ? group.shapes : [{node:n,x:0,y:0,w,h,alpha:1}]).filter(s => s.w > 0 && s.h > 0 && s.alpha > 0)
-  for (const s of shapes) {
-    const item = s.node, side = Math.min(s.w,s.h)
-    const r = item.kind === 6 ? -2 : item.r[6]
-    if (r === -1) { s.x += (s.w-side)/2; s.y += (s.h-side)/2; s.w = s.h = side }
-    s.radius = item.ellipse ? -1 : r < 0 ? side/2 : Math.min(r,side/2)
-    const dx = pointer.x-s.x-s.w/2, dy = pointer.y-s.y-s.h/2
-    s.glow = Number(item.interactive && !item.style.disabled && !item.covered && Math.abs(dx)<=s.w/2 && Math.abs(dy)<=s.h/2)
-    const press = s.glow * glassPointer.press
-    s.x += (dx*.08-s.w*.035)*press; s.y += (dy*.08-s.h*.035)*press
-    s.w *= 1+.07*press; s.h *= 1+.07*press
-    if (s.radius > 0) s.radius *= 1+.07*press
+  const items = group ? group.shapes : [{node:n,x:0,y:0,w,h,alpha:1}]
+  // Intern the host's union keys and colors only for this container. Blood
+  // returns the backdrop patch followed by one record per original item.
+  const keys = new Map()
+  const id = key => {
+    if (!keys.has(key)) keys.set(key, keys.size+1)
+    return keys.get(key)
   }
+  const patch = engineBuffer(6 + 12*items.length)
+  for (const [i,s] of items.entries()) {
+    const item = s.node, key = item.style.glassUnion
+    patch.set([s.x,s.y,s.w,s.h,s.alpha,item.r[6],!!item.ellipse,item.kind,
+      !!item.interactive && !item.style.disabled && !item.covered, key ? id(key) : 0, id(item.glassTint), item.glass], 6+12*i)
+  }
+  engine.glass_shapes(patch.byteOffset, patch.length, pointer.x, pointer.y, glassPointer.press)
+  const shapes = items.filter((s,i) => {
+    const start = 6+12*i
+    if (!patch[start+4]) return false
+    ;[s.x,s.y,s.w,s.h,s.alpha,s.radius,s.glow] = patch.subarray(start,start+7)
+    s.box = start+8
+    return true
+  })
   if (glassGPU === undefined) {
     try { glassGPU = glassProgram() } catch (error) { console.warn('Glass shader unavailable', error); glassGPU = null }
   }
   if (shapes.length) {
-    if (!n.path && glassGPU?.(ctx, shapes, group?.gap ?? 0, pointer)) glassBackend ??= 'webgl2'
+    if (!n.path && glassGPU?.(ctx, shapes, group?.gap ?? 0, patch)) glassBackend ??= 'webgl2'
     else {
       glassBackend = 'canvas2d'
-      // Without GL, approximate the neck between neighboring round lenses
-      // with a tapered bridge. No optical displacement in this path.
-      const combined = new Path2D()
       const shared = group && shapes.length <= 32 && shapes.every(s =>
         s.alpha === 1 && s.node.glass === n.glass && s.node.glassTint === n.glassTint)
-      if (shared) for (const [i,a] of shapes.entries()) {
-        combined.addPath(shapePath(a.node,a.x,a.y,a.w,a.h,a.radius))
-        for (const b of shapes.slice(i+1)) {
-          const dx = b.x+b.w/2-a.x-a.w/2, dy = b.y+b.h/2-a.y-a.h/2
-          const distance = Math.hypot(dx,dy), gap = distance-a.radius-b.radius
-          if (gap >= group.gap || gap < 0 || Math.min(a.radius,b.radius) <= 0) continue
-          const r = Math.min(a.radius,b.radius) * Math.sqrt(1-gap/group.gap)
-          const bridge = new Path2D()
-          bridge.moveTo(0,-r)
-          bridge.bezierCurveTo(distance*.45,-r*.2,distance*.55,-r*.2,distance,-r)
-          bridge.lineTo(distance,r)
-          bridge.bezierCurveTo(distance*.55,r*.2,distance*.45,r*.2,0,r)
-          bridge.closePath()
-          combined.addPath(bridge, new DOMMatrix().translate(a.x+a.w/2,a.y+a.h/2).rotate(Math.atan2(dy,dx)*180/Math.PI))
+      if (shared) {
+        // Finish consuming the patch before shapePath borrows scratch for
+        // capsule points. Add each lens followed by its bridges in paint order.
+        glassItems = items
+        engine.glass_bridges(patch.byteOffset, patch.length, group.gap)
+        glassItems = null
+        const combined = new Path2D()
+        for (const s of shapes) {
+          combined.addPath(shapePath(s.node,s.x,s.y,s.w,s.h,s.radius))
+          if (s.bridges) combined.addPath(s.bridges)
         }
+        drawMaterial(ctx,n,combined,width,height)
       }
-      if (shared) drawMaterial(ctx,n,combined,width,height)
       for (const s of shapes) {
         ctx.save(); ctx.translate(s.x,s.y); ctx.globalAlpha *= s.alpha
         const path = shapePath(s.node,0,0,s.w,s.h,s.radius)

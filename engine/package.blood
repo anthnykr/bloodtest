@@ -3,7 +3,7 @@ Package {
     src: "."
     caps: []
     ffi: Ffi {
-        symbols: ["render", "canvas_*"]
+        symbols: ["render", "canvas_*", "text_*", "glass_*", "input_*", "paint_*"]
         common: Link { ld_flags: ["--allow-undefined"] }
     }
 }
