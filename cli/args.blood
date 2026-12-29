@@ -1,0 +1,213 @@
+namespace bt
+
+priv struct Options {
+    command: str = ""
+    input: str = ""
+    session: str = "default"
+    root: str = ""
+    preview: str = ""
+    target: str = ""
+    device: str = "phone"
+    output: str = ""
+    args: str = "[]"
+    watch: bool = false
+    hot: bool = false
+    json: bool = false
+}
+
+priv fn usage() -> str {
+    r#"Usage: bloodtest COMMAND [--json] [--session NAME]
+  run INPUT [--target NAME] [--root View | --preview NAME_OR_INDEX] [--device phone|tablet] [--watch | --hot]
+  check INPUT [--target NAME] [--root View | --preview NAME_OR_INDEX] [--device phone|tablet]
+  export INPUT --output FILE [--target NAME] [--root View | --preview NAME_OR_INDEX] [--device phone|tablet]
+  capabilities
+  inspect
+  tap LABEL_OR_ID
+  hold LABEL_OR_ID
+  fill LABEL_OR_ID TEXT
+  drag LABEL_OR_ID DX DY
+  pinch LABEL_OR_ID SCALE
+  rotate LABEL_OR_ID RADIANS
+  scroll LABEL_OR_ID POINTS
+  freeze | advance MILLISECONDS | resume
+  snapshot NAME | restore NAME
+  type-size CATEGORY
+  theme light|dark
+  replay STEPS.json
+  device phone|tablet|rotate
+  screenshot --output FILE
+  stop"#
+}
+
+priv fn check_arity(command: str, count: u64) fails { Failure } {
+    let expected: u64 = match command {
+        "inspect" | "capabilities" | "freeze" | "resume" | "screenshot" | "stop" => 0
+        "run" | "check" | "export" | "tap" | "hold" | "replay" | "snapshot" | "restore"
+        | "advance" | "type-size" | "theme" | "device" => 1
+        "fill" | "scroll" | "pinch" | "rotate" => 2
+        "drag" => 3
+        _ => fail Failure { message: usage() }
+    }
+    if count != expected { fail Failure { message: usage() } }
+}
+
+priv fn action_number(text: str) -> f64 fails { Failure } {
+    // JavaScript Number trims Unicode whitespace, including BOM but not NEXT LINE.
+    let start = 0u64
+    let end = 0u64
+    for (i, c) in text.char_indices() {
+        if c == 0xfeff || (c != 0x85 && std.text.is_whitespace(c)) { continue }
+        if c > 127 { fail Failure { message: "Expected numeric value" } }
+        if end == 0 { start = i }
+        end = i+1
+    }
+    let s = text[start..end]
+    let n = if s.len() > 2 && s.byte(0) == '0' && s.byte(1) is 'x' | 'X' | 'o' | 'O' | 'b' | 'B' {
+        let integer = std.bigint.BigInt.parse(s) ?? fail Failure { message: "Expected numeric value" }
+        integer.to_f64()
+    } else {
+        std.num.parse_f64(s) ?? fail Failure { message: "Expected numeric value" }
+    }
+    if !std.f64.is_finite(n) { fail Failure { message: "Expected numeric value" } }
+    n
+}
+
+// Replay also accepts numbers in text positions; 42 and -0 become "42" and "0".
+priv fn action_number_text(n: f64) -> str {
+    if n == 0.0 { return "0" }
+    let s = ""
+    s.push_f64_shortest_compact(n)
+    // JavaScript uses plain decimal for exponents -6 through 20, unlike Blood's -4 through 15.
+    let e = s.find("e") ?? return s
+    let exponent = std.num.parse_i64(s[e+1..]) ?? return s
+    if exponent < -6 { return s }
+    if exponent >= 21 { return s.replace("e", "e+") }
+    let sign = if n < 0.0 { "-" } else { "" }
+    let digits = s[sign.len()..e].clone().replace(".", "")
+    if exponent < 0 {
+        let zeros = "0".repeat((-1-exponent).to_u64())
+        return "${sign}0.$zeros$digits"
+    }
+    let zeros = "0".repeat(exponent.to_u64()+1-digits.len())
+    "$sign$digits$zeros"
+}
+
+// Both the CLI and replay accept numeric strings. Labels and text stay strings.
+priv fn action_args(command: str, args: Vec<str>, mut values: Vec<std.json.Value>) fails { Failure } {
+    if command == "device" && !(args[0] is "phone" | "tablet" | "rotate") {
+        fail Failure { message: "Expected device phone|tablet|rotate" }
+    }
+    if command == "theme" && !(args[0] is "light" | "dark") {
+        fail Failure { message: "Expected light or dark" }
+    }
+    for i in 0..args.len() {
+        if command == "advance" || (i > 0 && command is "drag" | "scroll" | "pinch" | "rotate") {
+            let n = action_number(args[i])?
+            if command == "pinch" && n <= 0.0 { fail Failure { message: "Expected a positive scale" } }
+            if command == "advance" && (n < 0.0 || n > 86400000.0) {
+                fail Failure { message: "Advance by 0 to 86400000 milliseconds" }
+            }
+            values.push(.Number { value: std.json.Number { text: action_number_text(n) } })
+        } else {
+            values.push(.Str { value: args[i].clone() })
+        }
+    }
+}
+
+priv fn replay_args(text: str) -> str fails { Failure } {
+    let data = std.json.Value.parse(text) catch {
+        error => fail Failure { message: "Invalid replay JSON: ${error.format_in(text)}" }
+    }
+    let .List { items } = data else { fail Failure { message: "Expected an array of actions" } }
+    let actions: Vec<Vec<std.json.Value>> = []
+    for i in 0..items.len() {
+        let .List { items: step } = items.get(i) else { fail Failure { message: "Invalid replay action" } }
+        if step.len() == 0 { fail Failure { message: "Invalid replay action" } }
+        let command = step.get(0).as_str() ?? fail Failure { message: "Invalid replay action" }
+        if !(command is "tap" | "hold" | "drag" | "fill" | "scroll" | "device" | "theme"
+            | "type-size" | "pinch" | "rotate" | "freeze" | "advance" | "resume") {
+            fail Failure { message: "Invalid replay action" }
+        }
+        let args: Vec<str> = []
+        for j in 1..step.len() {
+            let item = step.get(j)
+            if item.as_str() is .Some(s) { args.push(s) }
+            else if item.as_f64() is .Some(n) { args.push(action_number_text(n)) }
+            else { fail Failure { message: "Invalid replay action" } }
+        }
+        check_arity(command, args.len())?
+        let values: Vec<std.json.Value> = [.Str { value: command.clone() }]
+        action_args(command, args, mut values)?
+        actions.push(values)
+    }
+    "[${std.json.encode(actions)}]"
+}
+
+priv fn parse(argv: Vec<str>) -> Options needs { std.sys.Fs } fails { Failure } {
+    let options = Options {}
+    let args: Vec<str> = []
+    let positional = false
+    let build_options = false
+    let i = 0u64
+    while i < argv.len() {
+        let arg = argv[i]
+        i += 1
+        if !positional && arg == "--" { positional = true; continue }
+        if positional || !arg.starts_with("--") {
+            if options.command == "" {
+                if arg == "" { fail Failure { message: usage() } }
+                options.command = arg.clone()
+            } else { args.push(arg.clone()) }
+            continue
+        }
+        match arg {
+            "--watch" => { options.watch = true }
+            "--hot" => { options.hot = true; options.watch = true }
+            "--json" => { options.json = true }
+            "--session" | "--output" | "--device" | "--root" | "--target" | "--preview" => {
+                if i == argv.len() || argv[i] == "" || argv[i].starts_with("--") {
+                    fail Failure { message: "Expected a value for $arg" }
+                }
+                let value = argv[i].clone()
+                i += 1
+                if arg == "--session" { options.session = value }
+                else if arg == "--output" { options.output = value }
+                else {
+                    build_options = true
+                    match arg {
+                        "--device" => { options.device = value }
+                        "--root" => { options.root = value }
+                        "--target" => { options.target = value }
+                        _ => { options.preview = value }
+                    }
+                }
+            }
+            _ => fail Failure { message: "Unknown option: $arg" }
+        }
+    }
+    let command = options.command
+    check_arity(command, args.len())?
+    if options.session.len() > 32 { fail Failure { message: "Invalid session name" } }
+    for j in 0..options.session.len() {
+        let c = options.session.byte(j)
+        if !std.text.is_ascii_alnum(c) && c != '_' && c != '-' { fail Failure { message: "Invalid session name" } }
+    }
+    if command is "run" | "check" | "export" {
+        options.input = args[0].clone()
+        if options.preview != "" && options.root != "" { fail Failure { message: "Choose either --preview or --root" } }
+        if !(options.device is "phone" | "tablet") { fail Failure { message: "Expected --device phone|tablet" } }
+    } else if build_options {
+        fail Failure { message: "--device, --root, --target and --preview are build options" }
+    }
+    let values: Vec<std.json.Value> = []
+    action_args(command, args, mut values)?
+    if options.watch && command != "run" { fail Failure { message: "--watch requires run" } }
+    if command is "screenshot" | "export" {
+        if options.output == "" { fail Failure { message: "Expected --output FILE" } }
+        if std.path.normalize(options.output).ascii_lower_str().ends_with(".swift") {
+            fail Failure { message: "Cannot overwrite Swift source" }
+        }
+    } else if options.output != "" { fail Failure { message: "--output requires screenshot or export" } }
+    options.args = if command == "replay" { replay_args(read_text(args[0])?)? } else { std.json.encode(values) }
+    options
+}

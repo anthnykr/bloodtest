@@ -1,0 +1,223 @@
+namespace bt
+
+@derive(std.Json)
+priv struct Sources {
+    files: Vec<str>,
+    modules: Vec<Module>,
+    images: Vec<Image>,
+    key: str,
+}
+
+@derive(std.Json)
+priv struct Module { name: str, files: Vec<str> }
+
+@derive(std.Json)
+priv struct Image { name: str, file: str, scale: u64 }
+
+// The scan is per call. Only SwiftPM's membership and resolution caches survive a watch tick.
+priv struct ProjectScan {
+    result: Sources = Sources { files: [], modules: [], images: [], key: "" },
+    seen: Map<str, bool> = Map.new(),
+    scratch: str,
+}
+
+priv struct ProjectTarget { name: str, id: str, primary: bool }
+
+priv fn select_target(targets: Vec<ProjectTarget>, name: str) -> ProjectTarget fails { Failure } {
+    let names = Vec.new<str>()
+    let matches = Vec.new<ProjectTarget>()
+    for t in targets {
+        names.push(t.name.clone())
+        if (name == "" && t.primary) || (name != "" && t.name == name) { matches.push(t.clone()) }
+    }
+    if matches.len() == 1 { return matches[0].clone() }
+    if name == "" && targets.len() == 1 { return targets[0].clone() }
+    let reason = if name == "" { "Choose a target" } else { "Unknown or unsupported target: $name" }
+    let available = if names.is_empty() { "none" } else { std.text.join(names, ", ") }
+    fail Failure { message: "$reason. Available --target names: $available" }
+}
+
+priv fn project_json(text: str, origin: str) -> std.json.Value fails { Failure } {
+    std.json.Value.parse(text) catch {
+        err => fail Failure { message: "$origin: ${err.format_in(text)}" },
+    }
+}
+
+priv fn project_field(value: std.json.Value, key: str) -> std.json.Value {
+    value.get(key) ?? std.json.Value.Null
+}
+
+priv fn project_text(value: std.json.Value, key: str) -> str {
+    let .Some(field) = value.get_view(key) else { return "" }
+    field.as_str() ?? ""
+}
+
+priv fn project_list(value: std.json.Value, key: str) -> Vec<view std.json.Value> from { value } {
+    let result = Vec.new<view std.json.Value>()
+    if value.get_view(key) is .Some(field) {
+        for i in 0..field.len() {
+            let .Some(item) = field.at_view(i) else { break }
+            result.push(move item)
+        }
+    }
+    result
+}
+
+priv fn project_strings(value: std.json.Value, key: str) -> Vec<str> {
+    let result = Vec.new<str>()
+    for item in project_list(value, key) { result.push(item.as_str() ?? "") }
+    result
+}
+
+priv fn project_entries(dir: str) -> Vec<std.sys.DirEntry> needs { std.sys.Fs } fails { Failure } {
+    std.sys.Fs.list(dir) catch { err => fail Failure { message: "$err" } }
+}
+
+priv fn project_kind(path: str) -> std.sys.FileKind needs { std.sys.Fs } fails { Failure } {
+    try { std.sys.Fs.stat(path)?.kind } catch { err => fail Failure { message: "$err" } }
+}
+
+priv fn project_realpath(path: str) -> str needs { std.sys.Fs } fails { Failure } {
+    std.sys.Fs.resolve(path) catch { err => fail Failure { message: "$err" } }
+}
+
+// A project is not permission to embed arbitrary files or follow symlinks. Fs.resolve
+// tolerates absent trailing components, so also stat the member before returning it.
+priv fn project_member(root: str, file: str) -> str needs { std.sys.Fs } fails { Failure } {
+    let path = std.path.normalize(std.path.join(root, file))
+    if (path != root && !path.starts_with("$root/")) || project_realpath(path)? != path {
+        fail Failure { message: "Unsupported source outside project or through a symlink: $path" }
+    }
+    if !(project_kind(path)? is .File | .Dir) { fail Failure { message: "Unsupported project file: $path" } }
+    path
+}
+
+priv fn is_project(entry: std.sys.DirEntry) -> bool {
+    (entry.kind is .File && entry.name == "Package.swift") ||
+        (entry.kind is .Dir && !entry.name.starts_with(".") && entry.name.ends_with(".xcodeproj"))
+}
+
+priv fn asset_scale(value: std.json.Value) -> u64 {
+    let scale = (value.as_str() ?? value.encode()).trim()
+    let start: u64 = if scale.starts_with("+") { 1 } else { 0 }
+    let end = scale.skip_bytes(start, std.text.is_ascii_digit)
+    std.num.max(std.num.parse_u64(scale[start..end]) ?? 1, 1)
+}
+
+priv fn image_set(dir: str, entries: Vec<std.sys.DirEntry>, mut result: Sources) needs { std.sys.Fs } fails { Failure } {
+    // Match only regular files in this directory. A catalog filename must never
+    // be able to read a symlink or an arbitrary path into the export.
+    let names = Set.new<str>()
+    for entry in entries {
+        if entry.kind is .File && !entry.name.starts_with(".") { let _ = names.insert(entry.name.clone()) }
+    }
+    if !names.contains("Contents.json") { return }
+    let path = "$dir/Contents.json"
+    let catalog = project_json(read_text(path)?, path)?
+    let best: u64 = 0
+    let file = ""
+    for image in project_list(catalog, "images") {
+        let filename = project_text(image, "filename")
+        if !names.contains(filename) { continue }
+        let lower = std.text.ascii_lower_str(filename)
+        if !lower.ends_with(".png") && !lower.ends_with(".jpg") && !lower.ends_with(".jpeg") { continue }
+        let idiom = project_text(image, "idiom")
+        if (idiom != "" && idiom != "universal") || project_field(image, "appearances").len() != 0 { continue }
+        let scale = asset_scale(project_field(image, "scale"))
+        if scale > best { best = scale; file = "$dir/$filename" }
+    }
+    if best == 0 { return }
+    let base = std.path.file_name(dir) ?? return
+    let name = base[0..base.len() - ".imageset".len()].clone()
+    for image in result.images {
+        if image.name == name { fail Failure { message: "Duplicate image set: $name" } }
+    }
+    result.images.push(Image { name, file, scale: best })
+}
+
+priv fn visit_sources(dir: str, include_swift: bool, synchronized: bool, excluded: Set<str>, mut result: Sources)
+    needs { std.sys.Fs } fails { Failure } {
+    let entries = project_entries(dir)?
+    if include_swift {
+        for entry in entries {
+            if is_project(entry) {
+                fail Failure { message: "Nested project in $dir; choose a project or source directory directly" }
+            }
+        }
+    }
+    if dir.ends_with(".imageset") { return image_set(dir, entries, mut result)? }
+    for entry in entries {
+        if entry.name.starts_with(".") || entry.name == "Package.swift" { continue }
+        let file = std.path.join(dir, entry.name)
+        if excluded.contains(file) { continue }
+        if entry.kind is .Dir {
+            let swift = include_swift && !(synchronized && file.ends_with(".xcassets"))
+            visit_sources(file, swift, synchronized, excluded, mut result)?
+        } else if include_swift && entry.kind is .File && file.ends_with(".swift") {
+            result.files.push(file)
+        } else if include_swift && synchronized {
+            match std.text.ascii_lower_str(std.path.extension(file) ?? "") {
+                "c" | "cc" | "cpp" | "m" | "mm" => fail Failure { message: "Unsupported Xcode source: $file" },
+                _ => {},
+            }
+        }
+    }
+}
+
+priv fn hash_sources(name: str, files: Vec<str>, mut hash: std.crypto.Sha256) needs { std.sys.Fs } fails { Failure } {
+    hash.update("$name\0")
+    for file in files {
+        hash.update("$file\0")
+        hash.update(read_bytes(file)?)
+        hash.update("\0")
+    }
+}
+
+// Hash contents, not mtimes: editors can replace files or preserve timestamps.
+priv fn watch_key(result: Sources) -> str needs { std.sys.Fs } fails { Failure } {
+    let hash = std.crypto.Sha256.new()
+    for group in result.modules { hash_sources(group.name, group.files, mut hash)? }
+    hash_sources("PreviewApp", result.files, mut hash)?
+    for image in result.images {
+        hash.update("${image.file}\0${image.scale}\0")
+        hash.update(read_bytes(image.file)?)
+    }
+    std.enc.hex_str(hash.finish())
+}
+
+priv fn sources(input: str, watch: bool, target: str, scratch: str, mut cache: Discovery) -> Sources
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { Failure } {
+    let scan = ProjectScan { scratch: scratch.clone() }
+    let kind = project_kind(project_realpath(input)?)?
+    let path = input.clone()
+    if kind is .Dir && !path.ends_with(".xcodeproj") {
+        let projects = Vec.new<str>()
+        for entry in project_entries(path)? {
+            if is_project(entry) { projects.push(entry.name.clone()) }
+        }
+        if projects.len() > 1 {
+            fail Failure { message: "Multiple projects; specify one directly: ${std.text.join(projects, ", ")}" }
+        }
+        if projects.len() == 1 { path = std.path.join(path, projects[0]) }
+    }
+    let base = std.path.file_name(path) ?? ""
+    if base == "Package.swift" {
+        let root = project_realpath(std.path.parent(path) ?? "/")?
+        swift_package(root, target, mut scan, mut cache)?
+    } else if path.ends_with(".xcodeproj") || base == "project.pbxproj" {
+        let project = if base == "project.pbxproj" { std.path.parent(path) ?? "/" } else { path.clone() }
+        xcode_project(project_realpath(project)?, target, mut scan, mut cache)?
+    } else if path.ends_with(".xcworkspace") {
+        fail Failure { message: "Unsupported Xcode workspace; choose a .xcodeproj" }
+    } else if target != "" {
+        fail Failure { message: "--target requires a Swift package or Xcode project" }
+    } else if kind is .Dir {
+        visit_sources(path, true, false, Set.new<str>(), mut scan.result)?
+    } else if kind is .File && path.ends_with(".swift") {
+        scan.result.files.push(path.clone())
+    }
+    if scan.result.files.is_empty() { fail Failure { message: "No Swift sources found: $path" } }
+    scan.result.files.sort()
+    if watch { scan.result.key = watch_key(scan.result)? }
+    scan.result
+}

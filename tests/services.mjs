@@ -1,13 +1,13 @@
 import assert from 'node:assert/strict'
 import { once } from 'node:events'
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
 import { setTimeout as wait } from 'node:timers/promises'
-import { build } from '../build.mjs'
-import { chrome } from '../cli/chrome.mjs'
+import { exportPreview } from './support/export.mjs'
+import { chrome } from './support/chrome.mjs'
 
 async function serve(t, handle) {
   const server = createServer(handle).listen(0, '127.0.0.1')
@@ -125,10 +125,10 @@ struct ContentView: View {
     }
   }
 }`)
-  const buildId = crypto.randomUUID()
-  const { html, parts } = await build({ files: [file], images: [], device: 'phone', command: 'run', buildId })
+  const page = join(dir, 'index.html')
+  const { buildId } = exportPreview(file, page)
+  const html = readFileSync(page, 'utf8')
   const origin = await serve(t, (req, res) => {
-    if (parts.has(req.url)) return res.end(parts.get(req.url).raw)
     res.writeHead(200, { 'Content-Type': 'text/html', 'Set-Cookie': 'preview=private; Path=/' })
     // Expose the module-private snapshot hooks to this test page only.
     res.end(html.replace(/<\/script>\s*$/, 'window.testStorage = { exportStorage, importStorage }\n</script>'))

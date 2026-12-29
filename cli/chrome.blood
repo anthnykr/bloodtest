@@ -1,0 +1,191 @@
+namespace bt
+
+@repr(C)
+priv struct PipeState {
+    pid: i32 = 0
+    channel: i32 = -1
+    errors: i32 = -1
+    used: i32 = 0
+    log: [u8; 2000] = [0; 2000]
+}
+
+priv shareable extern service ChromePipe {
+    fn start(mut pipe: PipeState, argv: [u8]) -> i32 = "bt_pipe_start"
+    fn io(mut pipe: PipeState, output: [u8], mut input: [u8], timeout: i32) -> i64 = "bt_pipe_io"
+    fn terminate(pipe: PipeState) = "bt_pipe_terminate"
+    fn finish(mut pipe: PipeState, force: i32) -> i32 = "bt_pipe_finish"
+}
+
+priv struct Browser {
+    pipe: PipeState = PipeState {}
+    buffer: std.bytes.Bytes = std.bytes.Bytes.new()
+    next: u64 = 0
+    session: str = ""
+}
+
+priv fn chrome_executable() -> str needs { std.sys.Env, std.sys.Fs } fails { Failure } {
+    let override = std.sys.Env.var("CHROME_PATH") ?? ""
+    if !override.is_empty() { return override }
+    for path in ["/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+                 "/Applications/Chromium.app/Contents/MacOS/Chromium"] {
+        if std.sys.Fs.exists(path) ?? false { return path.clone() }
+    }
+    let paths = std.sys.Env.var("PATH") ?? ""
+    for dir in paths.split(":") {
+        for name in ["google-chrome", "google-chrome-stable", "chromium", "chromium-browser", "chrome"] {
+            let path = std.path.join(dir, name)
+            if std.sys.Fs.exists(path) ?? false { return path }
+        }
+    }
+    if std.sys.Env.var("HOME") is .Some(home) {
+        let cache = "$home/.agent-browser/browsers"
+        let latest = ""
+        for entry in std.sys.Fs.list(cache) ?? [] {
+            let path = "$cache/${entry.name}/chrome"
+            if entry.name > latest && (std.sys.Fs.exists(path) ?? false) { latest = entry.name.clone() }
+        }
+        if !latest.is_empty() { return "$cache/$latest/chrome" }
+    }
+    fail Failure { message: "Chrome or Chromium not found. Set CHROME_PATH to its executable." }
+}
+
+priv fn open_browser(profile: str) -> Browser needs { std.sys.Env, std.sys.Fs, ChromePipe } fails { Failure } {
+    let executable = chrome_executable()?
+    if profile.contains("\u{0}") { fail Failure { message: "Invalid Chrome profile path" } }
+    let argv = std.text.join([executable.clone(), "--headless", "--remote-debugging-pipe", "--no-first-run",
+        "--disable-background-networking", "--disable-dev-shm-usage", "--user-data-dir=$profile", "about:blank", ""], "\u{0}")
+    let browser = Browser {}
+    let code = ChromePipe.start(mut browser.pipe, argv)
+    if code != 0 {
+        let error = std.os.Errno { code }
+        fail Failure { message: "spawn $executable ${error.name()}: ${error.message()}" }
+    }
+    browser
+}
+
+// Commands run serially. Keep unfinished NUL-delimited frames as bytes (a
+// read may split a UTF-8 scalar), and skip events and late replies by id.
+priv fn cdp(mut browser: Browser, method: str, params: str) -> std.json.Value
+    needs { ChromePipe, std.sys.Clock } fails { Failure } {
+    if browser.pipe.pid == 0 { fail Failure { message: "Chrome exited." } }
+    browser.next += 1
+    let id = browser.next
+    let closing = method == "Browser.close"
+    let deadline = std.sys.Clock.now() + if closing { 3000000000u64 } else { 30000000000u64 }
+    let session = if closing || browser.session.is_empty() { "" } else { ",\"sessionId\":${std.json.encode(browser.session)}" }
+    let request = "{\"id\":$id,\"method\":${std.json.encode(method)},\"params\":$params$session}\u{0}"
+    let bytes: [u8] = request
+    let sent = 0u64
+    let scanned = 0u64
+    let chunk = std.bytes.Bytes.zeroed(65536)
+    loop {
+        let now = std.sys.Clock.now()
+        if now >= deadline { fail Failure { message: "Chrome timed out: $method" } }
+        if sent == bytes.len() {
+            let end = std.bytes.find_byte(browser.buffer, scanned, browser.buffer.len(), 0)
+            if end < browser.buffer.len() {
+                let parsed = try std.json.Value.parse_bytes(browser.buffer.view_range(0, end))
+                browser.buffer.consume(end + 1)
+                let .Ok(frame) = parsed else { fail Failure { message: "Invalid Chrome response: $method" } }
+                scanned = 0
+                let number = frame.get("id") ?? std.json.Value.Null
+                if (number.as_u64() ?? 0) != id { continue }
+                let error = frame.get("error") ?? std.json.Value.Null
+                if !error.is_null() { fail Failure { message: cdp_string(error, "message") } }
+                return frame.get("result") ?? std.json.Value.Null
+            }
+            scanned = end
+        }
+        let timeout = ((deadline - now + 999999) / 1000000).to_i32()
+        let n = ChromePipe.io(mut browser.pipe, bytes[sent..bytes.len()], mut chunk.slice_mut(0, 65536), timeout)
+        if n < 0 {
+            let log = std.text.from_utf8_lossy(browser.pipe.log[0..browser.pipe.used.to_u64()])
+            fail Failure { message: "Chrome exited. ${log.trim()}" }
+        }
+        if sent < bytes.len() { sent += n.to_u64() }
+        else { browser.buffer.push_bytes(chunk.view_range(0, n.to_u64())) }
+    }
+}
+
+priv fn cdp_string(value: std.json.Value, key: str) -> str {
+    let field = value.get(key) ?? std.json.Value.Null
+    field.as_str() ?? ""
+}
+
+priv fn evaluate(mut browser: Browser, expression: str) -> str needs { ChromePipe, std.sys.Clock } fails { Failure } {
+    let params = "{\"expression\":${std.json.encode(expression)},\"awaitPromise\":true,\"returnByValue\":true}"
+    let response = cdp(mut browser, "Runtime.evaluate", params)?
+    let details = response.get("exceptionDetails") ?? std.json.Value.Null
+    if !details.is_null() {
+        let exception = details.get("exception") ?? std.json.Value.Null
+        let message = cdp_string(exception, "description")
+        if message.is_empty() { message = cdp_string(details, "text") }
+        let end = message.find("\n    at ") ?? message.len()
+        fail Failure { message: message[0..end].clone() }
+    }
+    let result = response.get("result") ?? std.json.Value.Null
+    let value = result.get("value") ?? std.json.Value.Null
+    value.encode()
+}
+
+priv const PREVIEW_READY: str = r#"(async (url, buildId) => {
+    if (location.href !== url) return false
+    const error = document.getElementById('error')?.textContent.trim()
+    if (error) throw Error(error)
+    return !!window.preview && (await window.preview.inspect()).buildId === buildId
+})"#
+
+priv fn load(mut browser: Browser, url: str, id: str) needs { ChromePipe, std.sys.Clock } fails { Failure } {
+    if browser.session.is_empty() {
+        let target = cdp(mut browser, "Target.createTarget", r#"{"url":"about:blank"}"#)?
+        let target_id = cdp_string(target, "targetId")
+        let attached = cdp(mut browser, "Target.attachToTarget", "{\"targetId\":${std.json.encode(target_id)},\"flatten\":true}")?
+        browser.session = cdp_string(attached, "sessionId")
+        let _ = cdp(mut browser, "Emulation.setDeviceMetricsOverride",
+            r#"{"width":1440,"height":1200,"deviceScaleFactor":1,"mobile":false}"#)?
+    }
+    let destination = std.json.encode(url)
+    let page = cdp(mut browser, "Page.navigate", "{\"url\":$destination}")?
+    let error = cdp_string(page, "errorText")
+    if !error.is_empty() { fail Failure { message: error } }
+    let ready = "$PREVIEW_READY($destination,${std.json.encode(id)})"
+    let deadline = std.sys.Clock.now() + 30000000000u64
+    while std.sys.Clock.now() < deadline {
+        if evaluate(mut browser, ready)? == "true" { return }
+        std.sys.Clock.sleep(std.time.millis(50))
+    }
+    fail Failure { message: "Preview did not initialize for build $id" }
+}
+
+priv const PREVIEW_ACTION: str = r#"(async (command, args) => {
+    if (command !== 'inspect' && command !== 'screenshot') await window.preview[command](...args)
+    await new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done)))
+    const error = document.getElementById('error')?.textContent.trim()
+    if (error) throw Error(error)
+    return await window.preview.inspect()
+})"#
+
+priv fn act(mut browser: Browser, command: str, args: str) -> str needs { ChromePipe, std.sys.Clock } fails { Failure } {
+    // Arguments cross the JavaScript boundary as data, never as source text.
+    let expression = "$PREVIEW_ACTION(${std.json.encode(command)},JSON.parse(${std.json.encode(args)}))"
+    let state = evaluate(mut browser, expression)?
+    if command != "screenshot" { return state }
+    let info = std.json.Value.parse(state) ?? std.json.Value.Null
+    let build = info.get("buildId") ?? std.json.Value.Null
+    let shot = cdp(mut browser, "Page.captureScreenshot", r#"{"format":"png"}"#)?
+    let png = shot.get("data") ?? std.json.Value.Null
+    "{\"buildId\":${build.encode()},\"png\":${png.encode()}}"
+}
+
+priv fn close_browser(mut browser: Browser) needs { ChromePipe, std.sys.Clock } {
+    if browser.pipe.pid == 0 { return }
+    let deadline = std.sys.Clock.now() + 3000000000u64
+    let closed = try cdp(mut browser, "Browser.close", "{}")
+    if closed.is_err() { ChromePipe.terminate(browser.pipe) }
+    loop {
+        let force = if std.sys.Clock.now() >= deadline { 1i32 } else { 0i32 }
+        if ChromePipe.finish(mut browser.pipe, force) != 0 { break }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    browser = Browser {}
+}

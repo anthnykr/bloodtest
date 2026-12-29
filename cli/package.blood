@@ -1,0 +1,9 @@
+Package {
+    name: "bt"
+    entry: "bt.main"
+    src: "."
+    ffi: Ffi {
+        symbols: ["bt_*"]
+        common: Link { c_sources: ["platform.c", "pipe.c", "compress.c"], libs: ["brotlienc", "z"] }
+    }
+}

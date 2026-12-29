@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { spawn, spawnSync } from 'node:child_process'
 import { once } from 'node:events'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createInterface } from 'node:readline'
@@ -147,6 +147,7 @@ struct TimerLabel: View {
   const lines = createInterface({ input: server.stdout })[Symbol.asyncIterator]()
   const start = JSON.parse((await lines.next()).value)
   assert.ifError(start.error)
+  assert.match(invoke(1, 'run', file).error, /Session already running/)
   assert.equal((await fetch(start.url + 'stop')).status, 404)
   assert.equal((await fetch(start.url, { method: 'POST' })).status, 405)
   const page = await (await fetch(start.url)).text()
@@ -173,8 +174,10 @@ struct TimerLabel: View {
   assert.equal(tablet.device, 'tablet')
   assert.equal(invoke(0, 'device', 'rotate').height, tablet.width)
   const output = join(dir, 'preview.png')
+  symlinkSync(file, output)
   invoke(0, 'screenshot', '--output', output)
   assert.equal(readFileSync(output).subarray(1, 4).toString(), 'PNG')
+  assert.equal(statSync(output).mode & 0o777, 0o600)
   assert.equal(readFileSync(file, 'utf8'), source)
   const steps = join(dir, 'steps.json')
   writeFileSync(steps, JSON.stringify([['tap', 'Add'], ['tap', 'Add'], ['fill', 'Name', '</script>']]))

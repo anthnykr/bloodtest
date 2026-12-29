@@ -1,0 +1,14 @@
+namespace bt
+
+// Exercise target membership without compiling deliberately incomplete fixtures.
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        let cache = Discovery {}
+        let found = sources(args[0], args[1] == "true", args[2], args[3], mut cache) catch {
+            Failure { message } => { std.sys.Stdio.eprintln(message); return 1 }
+        }
+        std.sys.Stdio.write_out(std.json.encode(found)) ?? return 1
+        0
+    }
+}

@@ -1,11 +1,11 @@
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
-import { join } from 'node:path'
+import { copyFileSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { basename, join } from 'node:path'
 import test from 'node:test'
 import { pathToFileURL } from 'node:url'
-import { build } from '../build.mjs'
-import { chrome } from '../cli/chrome.mjs'
+import { exportPreview } from './support/export.mjs'
+import { chrome } from './support/chrome.mjs'
 
 const repo = join(import.meta.dirname, '..')
 const ios = join(repo, 'tests/parity/ios')
@@ -106,11 +106,10 @@ test('Liquid Glass against the iOS compositor', async t => {
   const entry = join(temp, 'Previews.swift')
   writeFileSync(entry, 'import SwiftUI\n' + names.map(name =>
     `#Preview("${name}") { GlassScene(name: "${name}") }`).join('\n'))
-  const buildId = crypto.randomUUID()
-  const { html, previews } = await build({ files: [join(repo, inputs[0]), entry], images: [], device: 'phone', buildId, command: 'export' })
-  assert.deepEqual(previews.map(p => p.name), names)
+  copyFileSync(join(repo, inputs[0]), join(temp, basename(inputs[0])))
   const page = join(temp, 'glass.html')
-  writeFileSync(page, html)
+  const { buildId, previews } = exportPreview(temp, page)
+  assert.deepEqual(previews.map(p => p.name), names)
   for (const { index, name } of previews) {
     await t.test(name, async t => {
       await browser.load(`${pathToFileURL(page).href}?case=${index}#preview=${index}`, buildId)
@@ -132,13 +131,11 @@ test('Liquid Glass against the iOS compositor', async t => {
 
 test('SwiftUI visual regressions against iOS', async t => {
   const { browser, temp, check } = setup(t, ios, [...sources, 'tests/parity/Capture.swift'], '--record-parity')
-  const files = sources.map(file => join(repo, file))
+  for (const file of sources) copyFileSync(join(repo, file), join(temp, basename(file)))
   for (const [root, limit] of Object.entries(limits)) {
     await t.test(root, async t => {
-      const buildId = crypto.randomUUID()
-      const { html } = await build({ files, images: [], root, device: 'phone', buildId, command: 'export' })
       const page = join(temp, `${root}.html`)
-      writeFileSync(page, html)
+      const { buildId } = exportPreview(temp, page, root)
       await browser.load(pathToFileURL(page).href, buildId)
       await check(t, root, limit)
     })
@@ -165,11 +162,10 @@ test('SwiftUI device matrix against iOS', async t => {
     const view = name.includes('.') ? name : `ReferenceScene(scene: .${name})`
     return `#Preview("${name}") { ${view} }`
   }).join('\n'))
-  const buildId = crypto.randomUUID()
-  const { html, previews } = await build({ files: [...files.map(f => join(repo, f)), entry], images: [], device: 'phone', buildId, command: 'export' })
-  assert.deepEqual(previews.map(p => p.name), names)
+  for (const file of files) copyFileSync(join(repo, file), join(temp, basename(file)))
   const page = join(temp, 'matrix.html')
-  writeFileSync(page, html)
+  const { buildId, previews } = exportPreview(temp, page)
+  assert.deepEqual(previews.map(p => p.name), names)
   for (const { index, name } of previews) {
     await browser.load(`${pathToFileURL(page).href}?case=${index}#preview=${index}`, buildId)
     const state = await browser.act('inspect', [])

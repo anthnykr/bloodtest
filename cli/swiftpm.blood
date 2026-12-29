@@ -1,0 +1,305 @@
+namespace bt
+
+priv struct SwiftPackage {
+    path: str,
+    key: str,
+    name: str,
+    description: std.json.Value,
+    manifest: std.json.Value,
+}
+
+priv struct Discovery {
+    packages: Map<str, SwiftPackage> = Map.new(),
+    resolution: str = "",
+    inputs: Map<str, str> = Map.new(),
+    graph: std.json.Value = .Null,
+}
+
+priv struct SwiftProduct { name: str, identity: str, declaration: str }
+
+// SwiftPM evaluates the actual manifest and computes membership (including
+// sources, exclude, custom paths and resource rules). Keep its scratch files external.
+priv fn swiftpm(path: str, scratch: str, command: Vec<str>) -> std.json.Value
+    needs { std.sys.Env, std.sys.Process } fails { Failure } {
+    let swiftc = std.sys.Env.var("SWIFTC") ?? ""
+    let tool = std.path.join(std.path.parent(swiftc) ?? "", "swift")
+    let args: Vec<str> = ["package", "--package-path", path.clone(), "--scratch-path", "$scratch/build"]
+    for arg in command { args.push(arg.clone()) }
+    project_json(exec(tool, args, "")?, tool)?
+}
+
+priv fn is_manifest(name: str) -> bool {
+    if name == "Package.swift" { return true }
+    let start = "Package@swift-".len()
+    let suffix = ".swift".len()
+    if !name.starts_with("Package@swift-") || !name.ends_with(".swift") || name.len() <= start + suffix { return false }
+    for i in start..name.len() - suffix {
+        if name.byte(i) != '.' && !std.text.is_ascii_digit(name.byte(i)) { return false }
+    }
+    true
+}
+
+priv fn manifests(path: str) -> str needs { std.sys.Fs } fails { Failure } {
+    let text = ""
+    for entry in project_entries(path)? {
+        if !is_manifest(entry.name) { continue }
+        if text != "" { text.push("\0") }
+        text.push("${entry.name}\0")
+        text.push(read_text(std.path.join(path, entry.name))?)
+    }
+    text
+}
+
+priv fn inventory(dir: str, mut hash: std.crypto.Sha256) needs { std.sys.Fs } fails { Failure } {
+    for entry in project_entries(dir)? {
+        if entry.name.starts_with(".") { continue }
+        let path = std.path.join(dir, entry.name)
+        hash.update(path)
+        if entry.kind is .Dir {
+            hash.update("/\0")
+            inventory(path, mut hash)?
+        } else { hash.update("\0") }
+    }
+}
+
+// Re-evaluate SwiftPM on manifest or membership changes, not on every source edit.
+priv fn package_at(path: str, scratch: str, mut cache: Discovery) -> SwiftPackage
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { Failure } {
+    let hash = std.crypto.Sha256.new()
+    hash.update(manifests(path)?)
+    inventory(path, mut hash)?
+    let key = std.enc.hex_str(hash.finish())
+    if cache.packages.get_view(path) is .Some(pkg) {
+        if pkg.key == key { return pkg.to_owned() }
+    }
+    let description = swiftpm(path, scratch, ["describe", "--type", "json"])?
+    let manifest = swiftpm(path, scratch, ["dump-package"])?
+    let name = project_text(description, "name")
+    let pkg = SwiftPackage { path: path.clone(), key, name, description, manifest }
+    cache.packages.insert(path.clone(), pkg.clone())
+    pkg
+}
+
+priv fn swift_named(value: std.json.Value, field: str, name: str) -> std.json.Value {
+    for item in project_list(value, field) {
+        if project_text(item, "name") == name { return item.to_owned() }
+    }
+    .Null
+}
+
+priv fn swift_first(value: std.json.Value, key: str) -> std.json.Value {
+    project_field(value, key).at(0) ?? std.json.Value.Null
+}
+
+priv fn swift_range(lower: str, upper: str) -> str {
+    "${std.json.encode(lower)}..<${std.json.encode(upper)}"
+}
+
+priv fn swift_dependency(dep: std.json.Value, identity: str) -> str fails { Failure } {
+    let path = project_text(dep, "path")
+    if path != "" { return ".package(path: ${std.json.encode(path)})" }
+    let location = project_field(dep, "location")
+    let url = project_text(swift_first(location, "remote"), "urlString")
+    if url == "" { url = swift_first(location, "local").as_str() ?? "" }
+    if url == "" { fail Failure { message: "Unsupported package dependency: $identity" } }
+    let req = project_field(dep, "requirement")
+    let range = swift_first(req, "range")
+    let version = ""
+    if !range.is_null() {
+        version = swift_range(project_text(range, "lowerBound"), project_text(range, "upperBound"))
+    } else {
+        for kind in ["exact", "revision", "branch"] {
+            if swift_first(req, kind).as_str() is .Some(value) {
+                version = "$kind: ${std.json.encode(value)}"
+                break
+            }
+        }
+    }
+    if version == "" { fail Failure { message: "Unsupported package requirement: $identity" } }
+    ".package(url: ${std.json.encode(url)}, $version)"
+}
+
+priv fn swift_product(pkg: SwiftPackage, name: str, owner: str, direct: bool) -> SwiftProduct fails { Failure } {
+    let wanted = std.text.lower(if owner == "" { name } else { owner })
+    for entry in project_list(pkg.manifest, "dependencies") {
+        let .Object { values, .. } = entry else { continue }
+        if values.len() == 0 { continue }
+        let dep = values.get(0).at(0) ?? std.json.Value.Null
+        let identity = project_text(dep, "identity")
+        let alias = project_text(dep, "nameForTargetDependencyResolutionOnly")
+        if std.text.lower(if alias == "" { identity } else { alias }) != wanted { continue }
+        for trait_info in project_list(dep, "traits") {
+            if project_text(trait_info, "name") != "default" {
+                fail Failure { message: "Unsupported package traits for $name" }
+            }
+        }
+        let declaration = if direct { swift_dependency(dep, identity)? } else { "" }
+        return SwiftProduct { name: name.clone(), identity, declaration }
+    }
+    fail Failure { message: "Cannot identify package for product $name in ${pkg.name}" }
+}
+
+priv fn record_manifests(graph: std.json.Value, mut inputs: Map<str, str>) needs { std.sys.Fs } fails { Failure } {
+    for dep in project_list(graph, "dependencies") {
+        let path = project_text(dep, "path")
+        if inputs.contains(path) { continue }
+        let text = manifests(path)?
+        inputs.insert(path, text)
+        record_manifests(dep, mut inputs)?
+    }
+}
+
+priv fn manifests_unchanged(inputs: Map<str, str>) -> bool needs { std.sys.Fs } fails { Failure } {
+    for path in inputs.keys_view() {
+        if manifests(path)? != (inputs.get(path) ?? "") { return false }
+    }
+    true
+}
+
+// A normal resolve writes Package.resolved beside the user's manifest, even with
+// --scratch-path. Resolve only the selected products together in a private consumer.
+// The checkouts in scratch/build must outlive the consumer and the entire scan.
+priv fn resolve_products(products: Vec<SwiftProduct>, lock: str, scratch: str, mut cache: Discovery) -> std.json.Value
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { Failure } {
+    if products.is_empty() { return .Null }
+    let deps = Vec.new<str>()
+    let uses = Vec.new<str>()
+    for product in products {
+        if !deps.contains(product.declaration) { deps.push(product.declaration.clone()) }
+        let use = ".product(name: ${std.json.encode(product.name)}, package: ${std.json.encode(product.identity)})"
+        if !uses.contains(use) { uses.push(use) }
+    }
+    let manifest = "// swift-tools-version: 6.0\nimport PackageDescription\n"
+    manifest.push("let package = Package(name: \"BloodTestConsumer\", dependencies: [${std.text.join(deps, ",")}],\n")
+    manifest.push("  targets: [.target(name: \"Consumer\", dependencies: [${std.text.join(uses, ",")}])])\n")
+    let has_lock = std.sys.Fs.exists(lock) catch { e => fail Failure { message: "$e" } }
+    let pins = if has_lock { read_text(lock)? } else { "" }
+    let key = sha("$manifest$pins")
+    if cache.resolution == key && manifests_unchanged(cache.inputs)? { return cache.graph.clone() }
+    let dir = "$scratch/consumer"
+    defer remove_tree(dir)
+    mkdir("$dir/Sources/Consumer")?
+    write_bytes("$dir/Sources/Consumer/Empty.swift", "")?
+    write_bytes("$dir/Package.swift", manifest)?
+    if pins != "" { write_bytes("$dir/Package.resolved", pins)? }
+    let graph = swiftpm(dir, scratch, ["show-dependencies", "--format", "json"])?
+    let inputs = Map.new<str, str>()
+    record_manifests(graph, mut inputs)?
+    cache.resolution = key
+    cache.inputs = inputs
+    cache.graph = graph.clone()
+    graph
+}
+
+priv struct SwiftSelection {
+    targets: Vec<std.json.Value> = [],
+    products: Vec<SwiftProduct> = [],
+    main: str,
+}
+
+// Walk only the selected closure. Postorder keeps each library before its clients.
+priv fn visit_target(pkg: SwiftPackage, name: str, mut selected: SwiftSelection, mut seen: Map<str, bool>) fails { Failure } {
+    let target = swift_named(pkg.description, "targets", name)
+    if project_text(target, "module_type") != "SwiftTarget" ||
+        (project_text(target, "type") != "library" && name != selected.main) {
+        fail Failure { message: "Unsupported SwiftPM target $name in ${pkg.name}: expected a pure Swift library or app" }
+    }
+    let id = "${pkg.path}\0$name"
+    if seen.lookup(id) is .Some(done) {
+        if !done { fail Failure { message: "Cyclic SwiftPM target dependency: $name" } }
+        return
+    }
+    seen.insert(id.clone(), false)
+    let info = swift_named(pkg.manifest, "targets", name)
+    if info.is_null() || project_field(info, "settings").len() > 0 || project_field(info, "pluginUsages").len() > 0 {
+        fail Failure { message: "Unsupported SwiftPM build settings or plugins in $name" }
+    }
+    for dep in project_list(info, "dependencies") {
+        let product = project_field(dep, "product")
+        let by_name = project_field(dep, "byName")
+        let args = if !product.is_null() { product.clone() } else if !by_name.is_null() { by_name.clone() }
+                   else { project_field(dep, "target") }
+        if args.len() == 0 || !(args.at(args.len() - 1) ?? std.json.Value.Null).is_null() ||
+            !(product.at(2) ?? std.json.Value.Null).is_null() {
+            fail Failure { message: "Unsupported module alias or conditional dependency in $name" }
+        }
+        let dependency = (args.at(0) ?? std.json.Value.Null).as_str() ?? ""
+        if !product.is_null() || (!by_name.is_null() && swift_named(pkg.description, "targets", dependency).is_null()) {
+            let owner = (product.at(1) ?? std.json.Value.Null).as_str() ?? ""
+            selected.products.push(swift_product(pkg, dependency, owner, selected.main != "")?)
+        } else { visit_target(pkg, dependency, mut selected, mut seen)? }
+    }
+    seen.insert(id, true)
+    selected.targets.push(target)
+}
+
+priv fn include_target(pkg: SwiftPackage, target: std.json.Value, main: str, mut result: Sources)
+    needs { std.sys.Fs } fails { Failure } {
+    let name = project_text(target, "name")
+    let dir = project_text(target, "path")
+    let files = Vec.new<str>()
+    for file in project_strings(target, "sources") {
+        let path = project_member(pkg.path, std.path.join(dir, file))?
+        if !path.ends_with(".swift") { fail Failure { message: "Expected Swift sources for $name" } }
+        files.push(path)
+    }
+    if files.is_empty() { fail Failure { message: "Expected Swift sources for $name" } }
+    files.sort()
+    if name == main {
+        result.files.append_move(move files)
+    } else {
+        let module_name = project_text(target, "c99name")
+        for existing in result.modules {
+            if existing.name == module_name { fail Failure { message: "Duplicate Swift module: $module_name" } }
+        }
+        result.modules.push(Module { name: module_name, files })
+    }
+    for resource in project_list(target, "resources") {
+        let path = project_member(pkg.path, project_text(resource, "path"))?
+        if project_kind(path)? is .Dir { visit_sources(path, false, false, Set.new<str>(), mut result)? }
+    }
+}
+
+priv fn swift_targets(pkg: SwiftPackage, names: Vec<str>, main: str, graph: std.json.Value,
+                      mut scan: ProjectScan, mut cache: Discovery)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { Failure } {
+    let selected = SwiftSelection { main: main.clone() }
+    for name in names { visit_target(pkg, name, mut selected, mut scan.seen)? }
+    if main != "" {
+        let resolved = resolve_products(selected.products, "${pkg.path}/Package.resolved", scan.scratch, mut cache)?
+        swift_libraries(selected.products, resolved, mut scan, mut cache)?
+    } else { swift_libraries(selected.products, graph, mut scan, mut cache)? }
+    for target in selected.targets { include_target(pkg, target, main, mut scan.result)? }
+}
+
+priv fn swift_libraries(products: Vec<SwiftProduct>, graph: std.json.Value, mut scan: ProjectScan, mut cache: Discovery)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { Failure } {
+    for product in products {
+        for node in project_list(graph, "dependencies") {
+            if project_text(node, "identity") != product.identity { continue }
+            let pkg = package_at(project_text(node, "path"), scan.scratch, mut cache)?
+            let lib = swift_named(pkg.description, "products", product.name)
+            if project_field(project_field(lib, "type"), "library").is_null() {
+                fail Failure { message: "Expected a Swift library product: ${product.name} in ${pkg.name}" }
+            }
+            swift_targets(pkg, project_strings(lib, "targets"), "", node, mut scan, mut cache)?
+            break
+        } else {
+            fail Failure { message: "SwiftPM did not resolve ${product.identity} for ${product.name}" }
+        }
+    }
+}
+
+priv fn swift_package(root: str, target: str, mut scan: ProjectScan, mut cache: Discovery)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { Failure } {
+    let pkg = package_at(root, scan.scratch, mut cache)?
+    let targets = Vec.new<ProjectTarget>()
+    for item in project_list(pkg.description, "targets") {
+        let kind = project_text(item, "type")
+        if kind is "library" | "executable" {
+            targets.push(ProjectTarget { name: project_text(item, "name"), id: "", primary: kind == "executable" })
+        }
+    }
+    let main = select_target(targets, target)?.name
+    swift_targets(pkg, [main.clone()], main, .Null, mut scan, mut cache)?
+}

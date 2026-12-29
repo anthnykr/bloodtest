@@ -1,0 +1,370 @@
+namespace bt
+
+priv struct Runtime { swift: str, dir: str, flags: Vec<str>, resource: str, exports: Vec<str> }
+
+priv fn runtime_files(dir: str, suffix: str) -> Vec<str> needs { std.sys.Fs } fails { Failure } {
+    let entries = std.sys.Fs.list(dir) catch { e => fail Failure { message: "$e" } }
+    let files: Vec<str> = []
+    for entry in entries {
+        if entry.name.ends_with(suffix) { files.push("$dir/${entry.name}") }
+    }
+    files.sort()
+    files
+}
+
+priv fn swift_word(b: u8) -> bool { b == '_' || std.text.is_ascii_alnum(b) }
+
+priv fn collect_symbols(code: str, prefix: str, mut symbols: Vec<str>) {
+    let pos: u64 = 0
+    loop {
+        let at = code.find_from(prefix, pos) ?? break
+        let start = at + prefix.len()
+        pos = code.skip_bytes(start, swift_word)
+        if pos > start + 8 && code.matches_at(start, "preview_") && code.matches_at(pos, "\")") {
+            symbols.push(code[start..pos].clone())
+        }
+    }
+}
+
+priv fn runtime(root: str) -> Runtime needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { Failure } {
+    let swift = std.sys.Env.var_non_empty("SWIFTC") ?? "swiftc"
+    let blood = std.sys.Env.var_non_empty("BLOOD") ?? "blood"
+    let info = exec(swift, ["-print-target-info"], root)?
+    let target = std.json.Cursor.new(info)
+    let (compiler, host_path) = try {
+        (target.field("compilerVersion")?.as_str()?, target.field("paths")?.field("runtimeResourcePath")?.as_str()?)
+    } catch { e => fail Failure { message: e.format() } }
+    let prefix = "swift version "
+    let start = (compiler.ascii_lower_str().find(prefix) ?? fail Failure { message: "Unknown compiler: $compiler" }) + prefix.len()
+    let end = compiler.skip_bytes(start) { b => std.text.is_ascii_digit(b) || b == '.' }
+    let version = compiler[start..end]
+    let host = "$host_path/host"
+    let name = "swift-$version-RELEASE_wasm"
+    let home = std.sys.home_dir() ?? ""
+    let sdk = std.sys.Env.var_non_empty("SWIFT_WASM_SDK") ?? "$home/.swiftpm/swift-sdks/$name.artifactbundle/$name/wasm32-unknown-wasip1"
+    if !(std.sys.Fs.exists("$sdk/WASI.sdk") ?? false) {
+        fail Failure { message: "Install the Swift $version Wasm SDK or set SWIFT_WASM_SDK to its wasm32-unknown-wasip1 directory" }
+    }
+    let resource = "$sdk/swift.xctoolchain/usr/lib/swift_static"
+    let flags: Vec<str> = ["-target", "wasm32-unknown-wasip1", "-sdk", "$sdk/WASI.sdk", "-resource-dir", resource.clone(),
+        "-static-stdlib", "-parse-as-library", "-whole-module-optimization", "-Osize"]
+    let sources = runtime_files("$root/SwiftUI", ".swift")?
+    let macro = "$root/macros/PreviewMacro.swift"
+    let engine = "$root/engine"
+    let imports: Vec<str> = []
+    let exports: Vec<str> = []
+    let key = std.crypto.Sha256.new()
+    key.update(exec(blood, ["--version"], root)?)
+    key.update("$compiler\0$host\0")
+    key.update(std.json.encode(flags))
+    for file in sources {
+        let code = read_text(file)?
+        key.update("\0$file\0")
+        key.update(code)
+        collect_symbols(code, "@_silgen_name(\"", mut imports)
+        collect_symbols(code, "@_cdecl(\"", mut exports)
+    }
+    let runtime_inputs: Vec<str> = [macro.clone(), "$root/cli/build.blood"]
+    runtime_inputs.append_move(runtime_files(engine, ".blood")?)
+    for file in runtime_inputs {
+        key.update("\0$file\0")
+        key.update(read_bytes(file)?)
+    }
+    let cache = "$root/.build"
+    let dir = "$cache/${std.enc.hex_str(key.finish())}"
+    if !(std.sys.Fs.exists(dir) ?? false) {
+        mkdir(cache)?
+        let stage = std.r#test.TempDir.new_in(cache, "runtime") catch { e => fail Failure { message: "$e" } }
+        let tmp = stage.path()
+        defer stage.close_quiet()
+        let _ = exec(swift, ["-I", host.clone(), "-L", host.clone(), "-Xlinker", "-rpath", "-Xlinker", host,
+            "-emit-library", "-module-name", "PreviewMacros", macro, "-o", "$tmp/libPreviewMacros.so"], root)?
+        let _ = exec(blood, ["build", "surface", "--target", "wasm32-unknown", "--emit", "cdylib", "-o", "$tmp/engine.wasm"], engine)?
+        write_bytes("$tmp/imports", "${std.text.join(imports, "\n")}\n")?
+        let args = flags.clone()
+        args.append_move(["-load-plugin-library", "$tmp/libPreviewMacros.so", "-module-name", "SwiftUI",
+            "-emit-module", "-emit-module-path", "$tmp/SwiftUI.swiftmodule", "-emit-object"])
+        args.append_move(move sources)
+        args.append_move(["-o", "$tmp/SwiftUI.o"])
+        let _ = exec(swift, args, root)?
+        // Only publish a complete runtime. Another builder may have won the race.
+        std.sys.Fs.rename(tmp, dir) catch {
+            e => { if !(std.sys.Fs.exists(dir) ?? false) { fail Failure { message: "$e" } } }
+        }
+    }
+    flags.append_move(["-load-plugin-library", "$dir/libPreviewMacros.so"])
+    Runtime { swift, dir, flags, resource, exports }
+}
+
+@derive(std.Json)
+priv struct SwiftSource { name: str, code: str }
+
+priv fn valid_swift_type(name: str, qualified: bool) -> bool {
+    if name.is_empty() || std.text.is_ascii_digit(name.byte(0)) { return false }
+    let at = name.skip_bytes(0, swift_word)
+    if at == 0 { return false }
+    while qualified && name.matches_at(at, ".") {
+        let end = name.skip_bytes(at + 1, swift_word)
+        if end == at + 1 { return false }
+        at = end
+    }
+    at == name.len()
+}
+
+priv fn has_main(code: str) -> bool {
+    for line in code.lines() {
+        let text = line.trim_start_view()
+        if text.starts_with("@main") && (text.len() == 5 || !swift_word(text.byte(5))) { return true }
+    }
+    false
+}
+
+priv fn default_view(sources: Vec<SwiftSource>) -> str {
+    let first = ""
+    for src in sources {
+        let code = src.code
+        let pos: u64 = 0
+        loop {
+            let at = code.find_from("struct", pos) ?? break
+            pos = at + 6
+            if at > 0 && swift_word(code.byte(at - 1)) { continue }
+            let start = code.skip_bytes(pos, std.text.is_ascii_space)
+            let end = code.skip_bytes(start, swift_word)
+            if start == pos || end == start { continue }
+            let colon = code.skip_bytes(end, std.text.is_ascii_space)
+            if !code.matches_at(colon, ":") { continue }
+            let view_at = code.skip_bytes(colon + 1, std.text.is_ascii_space)
+            if code.matches_at(view_at, "SwiftUI.") { view_at += 8 }
+            if !code.matches_at(view_at, "View") || (view_at + 4 < code.len() && swift_word(code.byte(view_at + 4))) { continue }
+            if code[start..end] == "ContentView" { return "ContentView" }
+            if first.is_empty() { first = code[start..end].clone() }
+        }
+    }
+    first
+}
+
+// The generated entry point is a separate file. User sources go straight to swiftc.
+priv fn add_entry(tmp: str, requested: str, sources: Vec<SwiftSource>, mut inputs: Vec<str>) needs { std.sys.Fs } fails { Failure } {
+    let name = if requested.is_empty() { default_view(sources) } else { requested.clone() }
+    if !valid_swift_type(name, true) { fail Failure { message: "Specify a Swift view type with --root or supply an @main App" } }
+    let entry = "$tmp/GeneratedPreviewApp.swift"
+    write_bytes(entry, "import SwiftUI\n@main struct GeneratedPreviewApp: App { var body: some Scene { WindowGroup { $name() } } }\n")?
+    inputs.push(move entry)
+}
+
+priv fn swift_args(rt: Runtime, tmp: str, name: str) -> Vec<str> {
+    let args = rt.flags.clone()
+    args.append_move(["-module-name", name.clone(), "-I", rt.dir.clone(), "-I", tmp.clone()])
+    args
+}
+
+priv fn link_app(root: str, rt: Runtime, tmp: str, inputs: Vec<str>) needs { std.sys.Process } fails { Failure } {
+    let args = swift_args(rt, tmp, "PreviewApp")
+    args.append_cloned(inputs)
+    args.append_move(["${rt.dir}/SwiftUI.o", "-o", "$tmp/app.wasm", "-Xclang-linker", "-mexec-model=reactor",
+        "-Xclang-linker", "-resource-dir=${rt.resource}/clang", "-Xlinker", "--allow-undefined-file=${rt.dir}/imports",
+        "-Xlinker", "--export-if-defined=__main_argc_argv", "-Xlinker", "--strip-all", "-Xlinker", "-z", "-Xlinker", "stack-size=4194304"])
+    for symbol in rt.exports { args.append_move(["-Xlinker", "--export=$symbol"]) }
+    let _ = exec(rt.swift, args, root)?
+}
+
+@derive(std.Json)
+priv struct Preview { key: str, file: str, line: u64, column: u64, name: str }
+
+@derive(std.Json)
+priv struct PreviewInfo { index: u64, file: str, line: u64, name: str, selected: bool }
+
+priv fn preview_key(key: str) -> Option<Preview> {
+    let prefix = "preview:PreviewApp/"
+    if !key.starts_with(prefix) { return .None }
+    let end = key.find_from(".swift:", prefix.len()) ?? return .None
+    if end == prefix.len() { return .None }
+    let parts = key[end + 7..key.len()].clone().splitn(":", 3)
+    if parts.len() != 3 { return .None }
+    let line = parts[0].parse_u64() ?? return .None
+    let column = parts[1].parse_u64() ?? return .None
+    .Some(Preview { key: key.clone(), file: key[prefix.len()..end + 6].clone(), line, column, name: parts[2].clone() })
+}
+
+priv fn wasm_u32(bytes: [u8], mut pos: u64) -> u64 fails { Failure } {
+    let .Ok { value, next } = bind.read_uleb128(bytes, pos) else { fail Failure { message: "Invalid Wasm integer" } }
+    if next - pos > 5 || value > 0xffffffff { fail Failure { message: "Invalid Wasm integer" } }
+    pos = next
+    value
+}
+
+// Section 7 is the export table. Read its length-prefixed names, not arbitrary
+// strings in code or data; only expanded, active #Preview declarations count.
+priv fn discover_previews(bytes: [u8]) -> Vec<Preview> fails { Failure } {
+    let found: Vec<Preview> = []
+    let pos: u64 = 8
+    let header: [u8] = "\0asm\x01\0\0\0"
+    if bytes.len() < pos || bytes[0..8] != header { fail Failure { message: "Invalid Wasm header" } }
+    while pos < bytes.len() {
+        let section = bytes[pos]
+        pos += 1
+        let size = wasm_u32(bytes, mut pos)?
+        let end = pos + size
+        if end > bytes.len() { fail Failure { message: "Invalid Wasm section" } }
+        if section != 7 { pos = end; continue }
+        let table = bytes[0..end]
+        let count = wasm_u32(table, mut pos)?
+        for _ in 0..count {
+            let n = wasm_u32(table, mut pos)?
+            if pos + n >= end { fail Failure { message: "Invalid Wasm export" } }
+            let key = std.text.from_utf8_slice(table[pos..pos + n]) ?? fail Failure { message: "Invalid Wasm export name" }
+            if preview_key(key) is .Some(item) { found.push(move item) }
+            pos += n + 1 // Skip the name and the export kind.
+            let _ = wasm_u32(table, mut pos)?
+        }
+        if pos != end { fail Failure { message: "Invalid Wasm export table" } }
+        break
+    }
+    found.sort_by { a, b =>
+        a.file.lower().cmp(b.file.lower()).then(b.file.cmp(a.file)).then(a.line.cmp(b.line)).then(a.column.cmp(b.column))
+    }
+    found
+}
+
+priv fn select_preview(previews: Vec<Preview>, requested: str, entry: bool) -> Option<u64> fails { Failure } {
+    if requested.is_empty() { return if entry { .None } else { .Some(0) } }
+    let numeric = requested.skip_bytes(0, std.text.is_ascii_digit) == requested.len()
+    let number = requested.parse_u64() ?? 0
+    let selected: Option<u64> = .None
+    for i in 0..previews.len() {
+        if (numeric && i + 1 == number) || (!numeric && requested == previews[i].name) {
+            if selected.is_some() { fail Failure { message: "Ambiguous preview: $requested. Use check --json for names and 1-based indices." } }
+            selected = .Some(i)
+        }
+    }
+    if selected.is_none() { fail Failure { message: "Unknown preview: $requested. Use check --json for names and 1-based indices." } }
+    selected
+}
+
+priv shareable extern service Compression {
+    fn bound(size: u64, gzip: u8) -> u64 = "bt_compress_bound"
+    fn encode(src: [u8], mut dst: [u8], gzip: u8) -> u64 = "bt_compress"
+}
+
+priv fn compressed(bytes: [u8], gzip: bool) -> Vec<u8> needs { Compression } fails { Failure } {
+    let mode: u8 = if gzip { 1 } else { 0 }
+    let cap = Compression.bound(bytes.len(), mode)
+    if cap == 0 { fail Failure { message: "Wasm file too large to compress" } }
+    let result = Vec.filled<u8>(cap, 0)
+    let n = Compression.encode(bytes, mut result, mode)
+    if n == 0 { fail Failure { message: "Wasm compression failed" } }
+    result.truncate(n)
+    result
+}
+
+priv fn pack_wasm(file: str, standalone: bool, out: str) -> str needs { std.sys.Fs, Compression } fails { Failure } {
+    let bytes = read_bytes(file)?
+    if standalone { return "\"${std.enc.base64_str(compressed(bytes, true)?, .Standard)}\"" }
+    // Bound individual responses so a slow or interrupted transfer can resume
+    // from cached parts. Only the current build's URLs are served.
+    let urls: Vec<str> = []
+    let pos: u64 = 0
+    while pos < bytes.len() {
+        let end = std.num.min(pos + (4 << 20), bytes.len())
+        let raw = bytes[pos..end]
+        let hash = sha(raw)
+        write_bytes("$out/$hash", raw)?
+        write_bytes("$out/$hash.br", compressed(raw, false)?)?
+        urls.push("/wasm/$hash")
+        pos = end
+    }
+    "{\"urls\":${std.json.encode(urls)},\"size\":${bytes.len()}}"
+}
+
+@derive(std.Json)
+priv struct BundleAsset { name: str, scale: u64, url: str }
+
+priv fn write_bundle(root: str, out: str, opt: Options, id: str, app: str, engine: str,
+    sources: Vec<SwiftSource>, images: Vec<Image>, previews: Vec<Preview>, selected: Option<u64>) needs { std.sys.Fs, Compression } fails { Failure } {
+    let assets: Vec<BundleAsset> = []
+    for image in images {
+        let kind = if image.file.ascii_lower_str().ends_with(".png") { "png" } else { "jpeg" }
+        let data = std.enc.base64_str(read_bytes(image.file)?, .Standard)
+        assets.push(BundleAsset { name: image.name.clone(), scale: image.scale, url: "data:image/$kind;base64,$data" })
+    }
+    let storage = sha("${opt.input}\0${opt.target}")
+    let payload = "{\"sources\":${std.json.encode(sources)},\"assets\":${std.json.encode(assets)}"
+    payload.push(",\"device\":${std.json.encode(opt.device)},\"buildId\":${std.json.encode(id)},\"storageID\":\"$storage\"")
+    payload.push(",\"previews\":${std.json.encode(previews)},\"selected\":${std.json.encode(selected)}")
+    let web = "$root/web"
+    let icon = std.enc.base64_str(read_bytes("$web/bloodtest.png")?, .Standard)
+    let html = read_text("$web/index.html")?.replace("bloodtest.png", "data:image/png;base64,$icon")
+    html.push("<script type=\"module\">\nconst bundle = ")
+    html.push(payload.replace("<", "\\u003c"))
+    let standalone = opt.command == "export"
+    html.push(",\"app\":")
+    html.push(pack_wasm(app, standalone, out)?)
+    html.push(",\"engine\":")
+    html.push(pack_wasm(engine, standalone, out)?)
+    html.push("};\n")
+    for script in ["services", "session", "glass", "type", "host", "studio"] {
+        html.push(read_text("$web/$script.js")?)
+        html.push("\n")
+    }
+    html.push("</script>\n")
+    write_bytes("$out/index.html", html)?
+}
+
+priv fn build(root: str, source: Sources, opt: Options, id: str, out: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process, Compression } fails { Failure } {
+    let rt = runtime(root)?
+    let tmp = "$out/app"
+    mkdir(tmp)?
+    defer remove_tree(tmp)
+    let sources: Vec<SwiftSource> = []
+    let main = false
+    let may_have_preview = false
+    for file in source.files {
+        let code = read_text(file)?
+        main = main || has_main(code)
+        may_have_preview = may_have_preview || code.contains("#Preview")
+        sources.push(SwiftSource { name: std.path.file_name(file) ?? file.clone(), code })
+    }
+    let inputs = source.files.clone()
+    for dep in source.modules {
+        let name = dep.name
+        if !valid_swift_type(name, false) || name == "SwiftUI" || name == "PreviewApp" {
+            fail Failure { message: "Invalid dependency module name: $name" }
+        }
+        let object = "$tmp/$name.o"
+        let args = swift_args(rt, tmp, name)
+        args.append_move(["-emit-module", "-emit-module-path", "$tmp/$name.swiftmodule", "-emit-object"])
+        args.append_cloned(dep.files)
+        args.append_move(["-o", object.clone()])
+        let _ = exec(rt.swift, args, root)?
+        inputs.push(move object)
+    }
+    if main && !opt.root.is_empty() { fail Failure { message: "Choose either a file containing @main or view-only sources with --root" } }
+    let entry = main || !opt.root.is_empty() || !may_have_preview
+    if !main && entry { add_entry(tmp, opt.root, sources, mut inputs)? }
+    link_app(root, rt, tmp, inputs)?
+    let app = "$tmp/app.wasm"
+    let previews: Vec<Preview> = []
+    if may_have_preview {
+        previews = discover_previews(read_bytes(app)?)?
+        // A comment or an inactive #if branch can contain the same spelling.
+        if previews.is_empty() && !entry && opt.preview.is_empty() {
+            add_entry(tmp, opt.root, sources, mut inputs)?
+            link_app(root, rt, tmp, inputs)?
+            entry = true
+        }
+    }
+    let selected = select_preview(previews, opt.preview, entry)?
+    for i in 0..source.files.len() {
+        let file = source.files[i]
+        if read_text(file)? != sources[i].code { fail Failure { message: "$file: source changed during build; retry" } }
+    }
+    if opt.command != "check" {
+        write_bundle(root, out, opt, id, app, "${rt.dir}/engine.wasm", sources, source.images, previews, selected)?
+    }
+    let result: Vec<PreviewInfo> = []
+    for i in 0..previews.len() {
+        let p = previews[i]
+        result.push(PreviewInfo { index: i + 1, file: p.file.clone(), line: p.line, name: p.name.clone(), selected: selected == .Some(i) })
+    }
+    std.json.encode(result)
+}

@@ -4,7 +4,7 @@
 
 - Keep BloodTest in a separate checkout outside the app. Run commands from the BloodTest root with an absolute path to the app. Don’t edit the app, inject an entry point or replace an unsupported API just to make a preview work.
 - Only build trusted inputs. SwiftPM evaluates manifests on the host and can download dependencies. The app can make network requests. Use test data and avoid controls that could change real accounts or data.
-- Follow [Linux setup](README.md#install-the-toolchains) for the pinned Swift compiler, matching Wasm SDK, Blood, Node, Clang and `wasm-ld`. No npm install is needed. `check` compiles without Chrome. `run` also needs Chrome or Chromium (`CHROME_PATH` if not on PATH).
+- Follow [Linux setup](README.md#install-the-toolchains) for Swift, the matching Wasm SDK, Blood and native build dependencies. `./bloodtest` builds the CLI on first use. Only the repository tests need Node.js. `check` compiles without Chrome. `run` also needs Chrome or Chromium (`CHROME_PATH` if not on PATH).
 - Use `./bloodtest --help` for syntax and `./bloodtest capabilities --json` for the API inventory. A listed name doesn’t guarantee support for every overload.
 
 ## Select the input

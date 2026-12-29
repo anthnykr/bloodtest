@@ -4,8 +4,8 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
 import { pathToFileURL } from 'node:url'
-import { build } from '../build.mjs'
-import { chrome } from '../cli/chrome.mjs'
+import { exportPreview } from './support/export.mjs'
+import { chrome } from './support/chrome.mjs'
 
 // Probe pixels relative to actual control bounds, not absolute positions in
 // the studio. Each modifier must survive the Swift -> Blood -> Canvas path.
@@ -74,10 +74,8 @@ struct Layers: View {
     }.buttonStyle(.plain)
   }
 }`)
-  const buildId = crypto.randomUUID()
-  const { html } = await build({ files: [file], images: [], root: 'Layers', device: 'phone', buildId, command: 'export' })
   const page = join(dir, 'layers.html')
-  writeFileSync(page, html)
+  const { buildId } = exportPreview(file, page, 'Layers')
   const browser = chrome()
   t.after(() => browser.close())
   await browser.load(pathToFileURL(page).href, buildId)
@@ -157,9 +155,8 @@ struct Lenses: View {
     }.frame(maxWidth: .infinity, maxHeight: .infinity).background(Color.black)
   }
 }`)
-  const buildId = crypto.randomUUID(), page = join(dir, 'glass.html')
-  const { html } = await build({ files: [file], images: [], root: 'Lenses', device: 'phone', buildId, command: 'export' })
-  writeFileSync(page, html)
+  const page = join(dir, 'glass.html')
+  const { buildId } = exportPreview(file, page, 'Lenses')
   for (const backend of ['webgl2', 'canvas2d']) await t.test(backend, async t => {
     const browser = chrome(backend === 'webgl2' ? ['--use-gl=angle','--use-angle=swiftshader','--enable-unsafe-swiftshader'] : ['--disable-webgl'])
     t.after(() => browser.close())

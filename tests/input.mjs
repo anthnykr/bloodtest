@@ -4,8 +4,8 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
 import { pathToFileURL } from 'node:url'
-import { build } from '../build.mjs'
-import { chrome } from '../cli/chrome.mjs'
+import { exportPreview } from './support/export.mjs'
+import { chrome } from './support/chrome.mjs'
 
 test('Swift bindings, focus, gestures and scrolling in an exported preview', { timeout: 120000 }, async t => {
   const dir = mkdtempSync(join(tmpdir(), 'bloodtest-input-'))
@@ -47,9 +47,7 @@ struct InputView: View {
         }.padding()
     }
 }`)
-  const buildId = crypto.randomUUID()
-  const { html } = await build({ files: [file], images: [], device: 'phone', buildId, command: 'export' })
-  writeFileSync(page, html)
+  const { buildId } = exportPreview(file, page)
   const browser = chrome()
   t.after(() => browser.close())
   await browser.load(pathToFileURL(page).href, buildId)

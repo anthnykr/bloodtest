@@ -1,0 +1,193 @@
+namespace bt
+
+@derive(std.Json)
+priv struct XcodeProject {
+    @std.Json(rename: "rootObject") root_object: str,
+    objects: Map<str, std.json.Value>,
+}
+
+priv fn xcode_object(pbx: XcodeProject, id: str) -> std.json.Value {
+    pbx.objects.get(id) ?? std.json.Value.Null
+}
+
+priv fn xcode_requirement(req: std.json.Value) -> str fails { Failure } {
+    let kind = project_text(req, "kind")
+    match kind {
+        "exactVersion" => "exact: ${std.json.encode(project_text(req, "version"))}",
+        "branch" | "revision" => "$kind: ${std.json.encode(project_text(req, kind))}",
+        "versionRange" => swift_range(project_text(req, "lowerBound"), project_text(req, "upperBound")),
+        "upToNextMajorVersion" | "upToNextMinorVersion" => {
+            let lower = project_text(req, "minimumVersion")
+            let parts = lower.split(".")
+            let major = std.num.parse_u64(parts.get(0) ?? "") ?? std.u64.MAX
+            let minor = std.num.parse_u64(parts.get(1) ?? "") ?? std.u64.MAX
+            if major == std.u64.MAX || minor == std.u64.MAX {
+                fail Failure { message: "Unsupported Xcode package requirement: $lower" }
+            }
+            let upper = if kind == "upToNextMajorVersion" { "${major + 1}.0.0" } else { "$major.${minor + 1}.0" }
+            swift_range(lower, upper)
+        },
+        _ => fail Failure { message: "Unsupported Xcode package requirement: $kind" },
+    }
+}
+
+priv fn xcode_product(name: str, reference: std.json.Value, root: str) -> SwiftProduct fails { Failure } {
+    let relative = project_text(reference, "relativePath")
+    if relative != "" {
+        let path = std.path.normalize(std.path.join(root, relative))
+        let identity = std.text.lower(std.path.file_name(path) ?? "")
+        return SwiftProduct { name: name.clone(), identity, declaration: ".package(path: ${std.json.encode(path)})" }
+    }
+    let url = project_text(reference, "repositoryURL")
+    let req = project_field(reference, "requirement")
+    if url == "" || req.is_null() { fail Failure { message: "Unsupported Xcode package reference" } }
+    let base = std.path.file_name(url) ?? ""
+    let identity = if base.ends_with(".git") { std.text.lower(base[0..base.len() - 4]) } else { std.text.lower(base) }
+    let declaration = ".package(url: ${std.json.encode(url)}, ${xcode_requirement(req)?})"
+    SwiftProduct { name: name.clone(), identity, declaration }
+}
+
+priv fn xcode_products(pbx: XcodeProject, config: std.json.Value, target: std.json.Value, root: str)
+    -> Vec<SwiftProduct> fails { Failure } {
+    for id in project_strings(target, "dependencies") {
+        let dep = xcode_object(pbx, project_text(xcode_object(pbx, id), "target"))
+        if !project_text(dep, "productType").contains("extension") {
+            let name = project_text(dep, "name")
+            let label = if name == "" { id } else { name }
+            fail Failure { message: "Unsupported Xcode target dependency: $label" }
+        }
+    }
+    let locals = Vec.new<str>()
+    for id in project_strings(config, "packageReferences") {
+        if project_text(xcode_object(pbx, id), "relativePath") != "" { locals.push(id.clone()) }
+    }
+    let products = Vec.new<SwiftProduct>()
+    for id in project_strings(target, "packageProductDependencies") {
+        let product = xcode_object(pbx, id)
+        let name = project_text(product, "productName")
+        let reference = project_text(product, "package")
+        if reference == "" && locals.len() == 1 { reference = locals[0].clone() }
+        if reference == "" { fail Failure { message: "Cannot identify Xcode package for $name" } }
+        products.push(xcode_product(name, xcode_object(pbx, reference), root)?)
+    }
+    products
+}
+
+priv fn xcode_target(pbx: XcodeProject, config: std.json.Value, name: str) -> ProjectTarget fails { Failure } {
+    let targets = Vec.new<ProjectTarget>()
+    for id in project_strings(config, "targets") {
+        let item = xcode_object(pbx, id)
+        if project_text(item, "isa") != "PBXNativeTarget" { continue }
+        let kind = project_text(item, "productType")
+        let primary = kind == "com.apple.product-type.application"
+        if primary || kind is "com.apple.product-type.framework" | "com.apple.product-type.library.static" |
+                              "com.apple.product-type.library.dynamic" {
+            targets.push(ProjectTarget { id: id.clone(), name: project_text(item, "name"), primary })
+        }
+    }
+    let target = select_target(targets, name)?
+    for owner in [pbx.root_object.clone(), target.id.clone()] {
+        let list = xcode_object(pbx, project_text(xcode_object(pbx, owner), "buildConfigurationList"))
+        for id in project_strings(list, "buildConfigurations") {
+            let settings = project_field(xcode_object(pbx, id), "buildSettings")
+            if settings is .Object { keys, .. } {
+                for i in 0..keys.len() {
+                    let key = keys.get(i)
+                    if key.starts_with("EXCLUDED_SOURCE_FILE_NAMES") || key.starts_with("INCLUDED_SOURCE_FILE_NAMES") {
+                        fail Failure { message: "Unsupported Xcode source membership settings in ${target.name}" }
+                    }
+                }
+            }
+        }
+    }
+    target
+}
+
+// A SOURCE_ROOT item starts at the project root even when it has a parent group.
+priv fn xcode_member(pbx: XcodeProject, parents: Map<str, str>, root: str, id: str) -> str
+    needs { std.sys.Fs } fails { Failure } {
+    let current = id.clone()
+    let path = ""
+    let visited = Set.new<str>()
+    loop {
+        let item = xcode_object(pbx, current)
+        let tree = project_text(item, "sourceTree")
+        let unsupported = item.get_view("sourceTree").is_some() && !(tree is "<group>" | "SOURCE_ROOT")
+        if item.is_null() || unsupported || !visited.insert(current.clone()) {
+            fail Failure { message: "Unsupported Xcode file reference: $current" }
+        }
+        path = std.path.join(project_text(item, "path"), path)
+        if tree == "SOURCE_ROOT" { break }
+        let .Some(parent) = parents.lookup(current) else { break }
+        current = parent
+    }
+    project_member(root, path)?
+}
+
+priv fn xcode_sources(pbx: XcodeProject, root: str, selected: ProjectTarget, target: std.json.Value, mut result: Sources)
+    needs { std.sys.Fs } fails { Failure } {
+    let parents = Map.new<str, str>()
+    for id in pbx.objects.keys_view() {
+        let .Some(group) = pbx.objects.get_view(id) else { continue }
+        for child in move project_strings(group, "children") { parents.insert(child, id.clone()) }
+    }
+    for id in project_strings(target, "fileSystemSynchronizedGroups") {
+        let group = xcode_object(pbx, id)
+        if project_text(group, "isa") != "PBXFileSystemSynchronizedRootGroup" || project_text(group, "path") == "" ||
+            project_field(group, "explicitFolders").len() > 0 || project_field(group, "explicitFileTypes").len() > 0 {
+            fail Failure { message: "Unsupported Xcode synchronized group: $id" }
+        }
+        let dir = xcode_member(pbx, parents, root, id)?
+        let excluded = Set.new<str>()
+        for exception in project_strings(group, "exceptions") {
+            let rule = xcode_object(pbx, exception)
+            if project_text(rule, "isa") != "PBXFileSystemSynchronizedBuildFileExceptionSet" {
+                fail Failure { message: "Unsupported Xcode membership rule: $exception" }
+            }
+            if project_text(rule, "target") == selected.id {
+                for file in project_strings(rule, "membershipExceptions") {
+                    let _ = excluded.insert(std.path.normalize("$dir/$file"))
+                }
+            }
+        }
+        visit_sources(dir, true, true, excluded, mut result)?
+    }
+    for id in project_strings(target, "buildPhases") {
+        let phase = xcode_object(pbx, id)
+        let kind = project_text(phase, "isa")
+        let source = kind == "PBXSourcesBuildPhase"
+        if !source && kind != "PBXResourcesBuildPhase" { continue }
+        for entry in project_strings(phase, "files") {
+            let build = xcode_object(pbx, entry)
+            let reference = project_text(build, "fileRef")
+            let path = project_text(xcode_object(pbx, reference), "path")
+            if source {
+                if !path.ends_with(".swift") || !project_field(build, "platformFilter").is_null() ||
+                    !project_field(build, "platformFilters").is_null() {
+                    let label = if path == "" { entry } else { path }
+                    fail Failure { message: "Unsupported Xcode source in ${selected.name}: $label" }
+                }
+                result.files.push(xcode_member(pbx, parents, root, reference)?)
+            } else if path.ends_with(".xcassets") {
+                let dir = xcode_member(pbx, parents, root, reference)?
+                visit_sources(dir, false, false, Set.new<str>(), mut result)?
+            }
+        }
+    }
+}
+
+priv fn xcode_project(project: str, name: str, mut scan: ProjectScan, mut cache: Discovery)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { Failure } {
+    let root = std.path.parent(project) ?? "/"
+    let text = exec("plutil", ["-convert", "json", "-o", "-", "--", "$project/project.pbxproj"], "")?
+    let pbx = std.json.decode<XcodeProject>(text) ?? fail Failure { message: "Invalid Xcode project: $project" }
+    let config = xcode_object(pbx, pbx.root_object)
+    if !project_field(config, "targets").is_array() { fail Failure { message: "Invalid Xcode project: $project" } }
+    let selected = xcode_target(pbx, config, name)?
+    let target = xcode_object(pbx, selected.id)
+    xcode_sources(pbx, root, selected, target, mut scan.result)?
+    let products = xcode_products(pbx, config, target, root)?
+    let lock = "$project/project.xcworkspace/xcshareddata/swiftpm/Package.resolved"
+    let graph = resolve_products(products, lock, scan.scratch, mut cache)?
+    swift_libraries(products, graph, mut scan, mut cache)?
+}

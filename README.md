@@ -1,6 +1,6 @@
 # <img src="web/bloodtest.png" alt="" width="36" align="absmiddle"> BloodTest
 
-**Run SwiftUI in a browser on Linux, without Xcode.** BloodTest compiles your Swift source to WebAssembly without editing it and uses [Blood](https://github.com/anomalyco/blood) for layout. You or your coding agent can inspect a screen, tap controls and replay the interaction from the CLI.
+**Run SwiftUI in a browser on Linux, without Xcode.** BloodTest compiles your Swift source to WebAssembly without editing it. [Blood](https://github.com/anomalyco/blood) powers the native CLI and handles layout, rendering decisions and gesture recognition in the browser. You or your coding agent can inspect a screen, tap controls and replay the interaction without installing Node.js.
 
 [For coding agents](#for-coding-agents) · [Quick start](#quick-start) · [Install](#install-the-toolchains) · [Native comparisons](#native-comparisons) · [SwiftUI coverage](#swiftui-coverage) · [MIT license](LICENSE)
 
@@ -63,7 +63,7 @@ The score compares color totals in 4 × 4 point tiles, so it **doesn't count mis
 
 ## Install the toolchains
 
-Tested on Debian 13 x86-64 with Node 26, Chrome 159, Swift 6.4.4 and Blood 0.0.26. Use Node 22 or newer, a current Chromium browser, Clang and `wasm-ld` on PATH. The session controller needs Unix sockets. On Debian, `clang-19` and `lld-19` install their tools under `/usr/lib/llvm-19/bin`.
+Tested on Debian 13 x86-64 with Chrome 159, Swift 6.4.4 and Blood 0.0.26. Install Clang, `wasm-ld`, `flock` and the development headers for zlib and Brotli. On Debian, the packages are `clang-19`, `lld-19`, `util-linux`, `zlib1g-dev` and `libbrotli-dev`. Add `/usr/lib/llvm-19/bin` to PATH.
 
 1. Install [Swift 6.4.4](https://www.swift.org/install/) and put its `usr/bin` first on PATH. The matching [Swift WebAssembly SDK](https://www.swift.org/documentation/articles/wasm-getting-started.html) is required. The browser executor uses Swift's experimental scheduling API, so pin both versions.
 2. Install [Blood 0.0.26](https://github.com/anomalyco/blood/releases/tag/v0.0.26). Keep the extracted release together, including its standard library store.
@@ -191,13 +191,17 @@ In files importing `SwiftUI`, `URLSession.shared.data(from:)`, `data(for:)` and 
 
 ## How it works
 
+On first use, `./bloodtest` compiles the [native Blood CLI](cli/) into `.build/bloodtest`. The launcher rebuilds it when the CLI sources change. The CLI discovers targets, runs the compilers, packages the preview, serves it on loopback and drives Chrome. Commands travel over a private Unix socket. Small C bindings handle POSIX operations, Chrome's debugging pipe and compression.
+
 `swiftc` compiles the unmodified input against our own `SwiftUI` module for `wasm32-unknown-wasip1`.
 
 The compiler expands each `#Preview` in its original file, so it can use private types. The CLI discovers previews from the compiled Wasm exports. Without `--preview`, an `@main App` or an explicit `--root` wins, followed by the first preview in filename and source order. If none exists, the builder tries `ContentView` or the first detected view. For `--root` and the fallback, a separate temporary entry point calls an accessible zero-argument initializer. Use `--root` only with view-only sources.
 
 For `Image("Cover")`, pass a directory containing the Swift files and `Assets.xcassets/Cover.imageset/Contents.json`. The preview embeds the highest-scale universal PNG or JPEG with no appearance override from **each** image set, even if unused. Single-file builds don't search outside the file. Image names must be unique. A question mark marks unresolved images; `inspect` reports their names in `missingAssets` and `missingSymbols`.
 
-Swift owns the view tree, actions, state and tasks. The browser bridges Swift values to a flat display list. `engine/layout.blood` runs as a separate Wasm module, measures and places the tree, and emits drawing commands. The host measures fonts, paints to Canvas, provides timers and maps accessible DOM controls to Swift callbacks. No other SwiftUI implementation or Blood UI framework is linked.
+Swift owns the view tree, actions, state and tasks. The browser passes the tree to a second Wasm module built from [`engine/`](engine/). Blood lays out text and controls, orders layers, resolves symbols and transforms, computes gradients and glass geometry, and emits drawing commands. It also calculates hit regions, recognizes gestures and handles scroll momentum.
+
+The JavaScript host loads both modules and connects them to browser APIs. It paints to Canvas, asks the browser to shape complex text, runs the GLSL glass shader through WebGL2 and connects accessible DOM controls, timers, storage and Fetch to Swift. Live and exported previews need JavaScript enabled in the browser. No other SwiftUI implementation or Blood UI framework is linked.
 
 ## SwiftUI coverage
 
@@ -223,7 +227,7 @@ Unimplemented Swift symbols normally fail at compile time. There is no generated
 
 ## Verify
 
-Run `node --test tests/*.mjs` on Linux with the toolchains above. The CLI tests exercise real builds in headless Chrome: previews, observation, animation, gestures, hit targets, navigation, scrolling, input, assets, screenshots, replay and rebuild recovery.
+Only the test suite requires Node.js (22 or newer, tested with 26). Run `node --test tests/*.mjs` on Linux with the toolchains above. The CLI tests exercise real builds in headless Chrome: previews, observation, animation, gestures, hit targets, navigation, scrolling, input, assets, screenshots, replay and rebuild recovery. The visual tests build their fixtures with `./bloodtest export`.
 
 ### Check visual regressions against Apple SwiftUI
 

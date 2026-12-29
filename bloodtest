@@ -1,2 +1,22 @@
-#!/usr/bin/env node
-import('./cli/main.mjs')
+#!/bin/sh
+set -eu
+umask 077
+root=$(dirname "$(realpath "$0")")
+export BLOODTEST_ROOT="$root"
+bin="$root/.build/bloodtest"
+
+# Serialize cold starts without holding the lock during a preview session.
+mkdir -p "$root/.build"
+(
+    flock 9
+    cd "$root/cli"
+    for src in *.blood *.c; do
+        if [ ! -x "$bin" ] || [ "$src" -nt "$bin" ]; then
+            trap 'rm -f "$bin.new"' EXIT
+            "${BLOOD:-blood}" build bt.main -o "$bin.new" >&2
+            mv -f "$bin.new" "$bin"
+            break
+        fi
+    done
+) 9>"$bin.lock"
+exec "$bin" "$@"

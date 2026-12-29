@@ -1,10 +1,27 @@
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { copyFileSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import test from 'node:test'
-import { sources } from '../cli/projects.mjs'
+
+const probe = mkdtempSync(join(tmpdir(), 'bloodtest-discover-'))
+test.after(() => rmSync(probe, { recursive: true, force: true }))
+test.before(() => {
+  writeFileSync(join(probe, 'package.blood'), 'Package { name: "bt", src: ".", entry: "bt.main" }\n')
+  for (const name of ['io', 'projects', 'swiftpm', 'xcode']) {
+    copyFileSync(join(import.meta.dirname, `../cli/${name}.blood`), join(probe, `${name}.blood`))
+  }
+  copyFileSync(join(import.meta.dirname, 'support/discover.blood'), join(probe, 'discover.blood'))
+  execFileSync(process.env.BLOOD || 'blood', ['build', 'bt.main', '-o', 'discover'], { cwd: probe })
+})
+
+function sources(input, watch = false, target = '') {
+  const args = [input, String(watch), target, probe]
+  const result = JSON.parse(execFileSync(join(probe, 'discover'), args, { encoding: 'utf8', stdio: 'pipe' }))
+  result.images = new Map(result.images.map(({name, file, scale}) => [name, {file, scale}]))
+  return result
+}
 
 function fixture(t) {
   const dir = mkdtempSync(join(tmpdir(), 'bloodtest-project-'))

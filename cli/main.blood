@@ -1,0 +1,83 @@
+namespace bt
+
+priv fn report(opt: Options, result: str) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let value = std.json.Cursor.new(result)
+    let error = value.str_or("error", "") ?? ""
+    let url = value.str_or("url", "") ?? ""
+    if opt.json {
+        std.sys.Stdio.write_out("$result\n")?
+    } else {
+        if !url.is_empty() {
+            let id = value.str_or("buildId", "") ?? ""
+            std.sys.Stdio.write_out("$url  build $id  session ${opt.session}\n")?
+        }
+        if !error.is_empty() { std.sys.Stdio.write_err_bytes("$error\n")? }
+        else if url.is_empty() {
+            let pretty = std.json.format_pretty(result) ?? result.clone()
+            std.sys.Stdio.write_out("$pretty\n")?
+        }
+    }
+    if error.is_empty() { 0 } else { 1 }
+}
+
+priv fn error_fields(message: str) -> str {
+    "\"error\":${std.json.encode(message)},\"diagnostics\":${diagnostics(message)}"
+}
+
+priv fn execute(argv: Vec<str>) -> u8
+    needs { std.sys.Host, std.sys.Threads, Platform, ChromePipe, Compression } fails { Failure, std.sys.IoError } {
+    if argv.is_empty() || argv[0] is "--help" | "-h" {
+        std.sys.Stdio.write_out("${usage()}\n")?
+        return 0
+    }
+    let opt = parse(argv)?
+    let root = std.sys.Env.var_non_empty("BLOODTEST_ROOT") ?? fail Failure { message: "Run the bloodtest launcher" }
+    if opt.command == "capabilities" { return report(opt, compatibility(root)?)? }
+    if opt.command is "check" | "export" | "run" {
+        opt.input = std.path.normalize(std.path.join(std.sys.Fs.resolve(".")?, opt.input))
+        let stage = std.r#test.TempDir.new_in(std.sys.temp_dir(), "bloodtest")?
+        defer stage.close_quiet()
+        let scratch = stage.path()
+        if opt.command == "run" {
+            serve(root, scratch, opt)?
+            return 0
+        }
+        let cache = Discovery {}
+        let source = sources(opt.input, false, opt.target, scratch, mut cache)?
+        let id = uuid()?
+        let previews = build(root, source, opt, id, scratch)?
+        let output = ""
+        if opt.command == "export" {
+            write_bytes(opt.output, read_bytes("$scratch/index.html")?)?
+            output = ",\"output\":${std.json.encode(opt.output)}"
+        }
+        let modules: Vec<str> = []
+        for dep in source.modules { modules.push(dep.name.clone()) }
+        return report(opt, "{\"ok\":true,\"buildId\":\"$id\",\"files\":${std.json.encode(source.files)},\"modules\":${std.json.encode(modules)},\"previews\":$previews$output}")?
+    }
+    let result = request(opt)?
+    if opt.command == "screenshot" {
+        let reply = std.json.Cursor.new(result)
+        if (reply.str_or("error", "") ?? "").is_empty() {
+            let png = reply.str_or("png", "") ?? ""
+            let id = reply.str_or("buildId", "") ?? ""
+            if png.is_empty() { fail Failure { message: "Missing screenshot" } }
+            let data = std.enc.base64_decode_vec(png, .Standard) ?? fail Failure { message: "Invalid screenshot" }
+            write_bytes(opt.output, data)?
+            return report(opt, "{\"buildId\":${std.json.encode(id)},\"output\":${std.json.encode(opt.output)}}")?
+        }
+    }
+    report(opt, result)?
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.sys.Threads.Live, Platform, ChromePipe, Compression } {
+        let argv = std.os.args()
+        let message = try { return execute(argv)? } catch {
+            Failure { message } => message
+            std.sys.IoError { kind, path } => "$path: $kind"
+        }
+        let opt = Options { json: argv.contains("--json") }
+        report(opt, "{${error_fields(message)}}") ?? 1
+    }
+}

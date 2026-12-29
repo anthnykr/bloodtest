@@ -1,0 +1,138 @@
+namespace bt
+
+@derive(std.Json)
+priv struct Capabilities {
+    schema: u64 = 1
+    runtime: str = "swift-wasm"
+    types: Vec<str> = []
+    functions: Vec<str> = []
+    symbols: Vec<str> = []
+    @std.Json(rename: "symbolVariants")
+    symbol_variants: Vec<str> = [".fill", ".circle", ".square", ".circle.fill", ".square.fill"]
+    actions: Vec<str> = ["inspect", "tap", "hold", "drag", "fill", "scroll", "pinch", "rotate", "theme",
+                         "type-size", "device", "freeze", "advance", "resume", "snapshot", "restore", "screenshot", "replay"]
+    limitations: Vec<str> = ["Partial SwiftUI overloads and rendering", "Browser CORS applies",
+                             "No Apple SDK binaries or native signing"]
+}
+
+priv fn declaration_char(c: u8) -> bool {
+    std.text.is_ascii_alnum(c) || c == '_'
+}
+
+// A declaration inventory, not a promise of every Apple overload or behavior.
+priv fn declarations(source: str, mut inventory: Capabilities) {
+    let parts = source.split_views("public ")
+    for i in 1..parts.len() {
+        let before = parts[i-1]
+        if before.len() > 0 && declaration_char(before.byte(before.len()-1)) { continue }
+        let decl = parts[i]
+        let start = 0u64
+        let keyword = decl.next_field(" ", mut start) ?? continue
+        let final_type = keyword == "final"
+        let method = keyword is "static" | "mutating"
+        if final_type || keyword == "static" { keyword = decl.next_field(" ", mut start) ?? continue }
+        if method && keyword == "mutating" { keyword = decl.next_field(" ", mut start) ?? continue }
+        if start >= decl.len() { continue }
+        let function = keyword == "func"
+        if function {
+            if final_type { continue }
+            // @_cdecl functions are the private bridge to the browser.
+            if before.trim_end_view().ends_with(")") {
+                let open = before.rfind("(") ?? 0
+                if before[0..open].ends_with("@_cdecl") { continue }
+            }
+        } else if method || !(keyword is "class" | "enum" | "struct" | "protocol" | "typealias" | "macro") {
+            continue
+        }
+        if function && decl[start..].starts_with("`") { start += 1 }
+        let end = start
+        while end < decl.len() && declaration_char(decl.byte(end)) { end += 1 }
+        if end == start || decl.byte(start) == '_' { continue }
+        if function { inventory.functions.push(decl[start..end].clone()) }
+        else { inventory.types.push(decl[start..end].clone()) }
+    }
+}
+
+priv fn compatibility(root: str) -> str needs { std.sys.Fs } fails { Failure } {
+    let inventory = Capabilities {}
+    let dir = "$root/SwiftUI"
+    let files = std.sys.Fs.list(dir) ?? fail Failure { message: "Cannot list $dir" }
+    for file in files {
+        if file.name.ends_with(".swift") { declarations(read_text("$dir/${file.name}")?, mut inventory) }
+    }
+    inventory.types.sort()
+    inventory.types.dedup()
+    inventory.functions.sort()
+    inventory.functions.dedup()
+
+    // Match outline arms of the form "symbol.name" => "M...".
+    let drawings = read_text("$root/engine/symbols.blood")?
+    let parts = drawings.split_views("\"")
+    for i in 1..parts.len() {
+        if i+1 >= parts.len() || parts[i].trim() != "=>" || !parts[i+1].starts_with("M") { continue }
+        let name = parts[i-1]
+        let j = 0u64
+        while j < name.len() && (declaration_char(name.byte(j)) || name.byte(j) == '.') { j += 1 }
+        if j > 0 && j == name.len() { inventory.symbols.push(name.to_owned()) }
+    }
+    inventory.symbols.sort()
+    std.json.encode(inventory)
+}
+
+// Classify only recognized names. An unknown symbol could be a user typo.
+priv fn unsupported(message: str) -> bool {
+    let parts = message.split_views("'")
+    for i in 1..parts.len() {
+        if i+1 == parts.len() { break }
+        let prefix = parts[i-1]
+        let name = parts[i]
+        if prefix.ends_with("no such module ") || prefix.ends_with("module dependency ") || prefix.ends_with("module dependency: ") {
+            if name is "UIKit" | "AppKit" | "SwiftData" | "CoreData" | "MapKit" | "Combine" | "AVFoundation"
+                | "CoreLocation" | "PhotosUI" | "StoreKit" | "Metal" | "SpriteKit" | "SceneKit" | "Charts"
+                | "WebKit" | "FoundationNetworking" { return true }
+        } else if prefix.ends_with("cannot find ") || prefix.ends_with("cannot find type ") {
+            if name is "NavigationSplitView" | "ScrollViewReader" | "Table" | "DisclosureGroup"
+                | "ContentUnavailableView" | "ShareLink" | "PhotosPicker" | "UIViewRepresentable"
+                | "UIViewControllerRepresentable" | "Map" | "Chart" | "VideoPlayer" { return true }
+        } else if prefix.ends_with("no member ") {
+            if name is "sensoryFeedback" | "scrollPosition" | "navigationTransition" | "swipeActions"
+                | "containerRelativeFrame" | "symbolEffect" | "safeAreaInset" { return true }
+        }
+    }
+    false
+}
+
+@derive(std.Json)
+priv struct Diagnostic {
+    @std.Json(omit_empty) file: Option<str> = .None
+    @std.Json(omit_empty) line: Option<u64> = .None
+    @std.Json(omit_empty) column: Option<u64> = .None
+    severity: str
+    kind: str
+    message: str
+}
+
+priv fn diagnostics(error: str) -> str {
+    let results: Vec<Diagnostic> = []
+    let lines = error.replace("\r", "\n").replace("\u{2028}", "\n").replace("\u{2029}", "\n")
+    for text in lines.lines() {
+        // Both paths and messages can contain colons. Anchor on the two numbers and severity.
+        let parts = text.split(":")
+        for i in 1..parts.len() {
+            if i+3 >= parts.len() { break }
+            if !(parts[i+2] is " error" | " warning" | " note") || !parts[i+3].starts_with(" ") { continue }
+            if parts[i].starts_with("+") || parts[i+1].starts_with("+") { continue }
+            let line = std.num.parse_u64(parts[i]) ?? continue
+            let column = std.num.parse_u64(parts[i+1]) ?? continue
+            let file = std.text.join(parts.slice(0, i), ":")
+            if file == "" { continue }
+            let message = std.text.join(parts.slice(i+3, parts.len()), ":")[1..].clone()
+            let kind = if unsupported(message) { "unsupported" } else { "swift" }
+            results.push(Diagnostic { file: .Some(file), line: .Some(line), column: .Some(column),
+                                      severity: parts[i+2][1..].clone(), kind, message })
+            break
+        }
+    }
+    if results.is_empty() { results.push(Diagnostic { severity: "error", kind: "tool", message: error.clone() }) }
+    std.json.encode(results)
+}

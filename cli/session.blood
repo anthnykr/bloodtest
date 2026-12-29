@@ -1,0 +1,200 @@
+namespace bt
+
+// Only the private Unix socket accepts commands. HTTP clients never share the
+// managed browser or gain access to local paths.
+priv fn socket_path(name: str) -> str needs { std.sys.Env, std.sys.Fs, Platform } fails { Failure } {
+    let home = std.sys.home_dir() ?? fail Failure { message: "Missing home directory" }
+    let dir = "$home/.bloodtest"
+    mkdir(dir)?
+    if Platform.owned(dir, 0) == 0 { fail Failure { message: "Expected private directory (mode 700): $dir" } }
+    "$dir/$name.sock"
+}
+
+priv fn receive(peer: std.os.Fd) -> str needs { std.sys.Net } fails { std.sys.IoError } {
+    let bytes = std.bytes.Bytes.new()
+    while std.sys.Net.recv(peer, mut bytes)? != 0 {}
+    bytes.to_str() ?? ""
+}
+
+priv fn refused(err: std.sys.IoError) -> bool {
+    if err.kind is .Other { code } { return code == std.os.ECONNREFUSED }
+    false
+}
+
+priv fn request(opt: Options) -> str needs { std.sys.Host, Platform } fails { Failure, std.sys.IoError } {
+    let path = socket_path(opt.session)?
+    let peer = std.sys.Unix.connect(path) catch {
+        e => {
+            if e.kind is .NotFound || refused(e) { fail Failure { message: "No running session: ${opt.session}" } }
+            fail e
+        }
+    }
+    defer std.sys.Net.close_quiet(move peer)
+    std.sys.Net.send(peer, "{\"command\":${std.json.encode(opt.command)},\"args\":${opt.args}}")?
+    std.sys.Net.shutdown_write(peer)?
+    let reply = receive(peer)?
+    if reply.is_empty() { fail Failure { message: "Session closed: ${opt.session}" } }
+    reply
+}
+
+priv fn bind_socket(path: str, name: str) -> std.os.Fd needs { std.sys.Host, Platform } fails { Failure, std.sys.IoError } {
+    std.sys.Unix.listen(path, 32) catch {
+        e => {
+            if Platform.owned(path, 1) == 0 { fail e }
+            // Only a refused connection to an owned socket indicates a stale session.
+            match try std.sys.Unix.connect(path) {
+                .Ok(peer) => {
+                    std.sys.Net.close_quiet(move peer)
+                    fail Failure { message: "Session already running: $name" }
+                }
+                .Err(err) => {
+                    if !refused(err) { fail err }
+                    std.sys.Fs.remove(path)?
+                    std.sys.Unix.listen(path, 32)?
+                }
+            }
+        }
+    }
+}
+
+priv struct Session {
+    root: str, scratch: str, url: str, opt: Options
+    cache: Discovery = Discovery {}
+    browser: Browser = Browser {}
+    id: str = "", key: str = "", error: str = ""
+}
+
+priv fn refresh(mut s: Session) needs { std.sys.Host, Platform, ChromePipe, Compression } fails { Failure, std.sys.IoError } {
+    if !s.opt.watch && !s.id.is_empty() { return }
+    let scan = try sources(s.opt.input, s.opt.watch, s.opt.target, s.scratch, mut s.cache)
+    let key = match scan { .Ok(src) => src.key.clone(), .Err(e) => e.message.clone() }
+    if key == s.key && !s.id.is_empty() { return }
+    let old = s.id.clone()
+    let id = uuid()?
+    let dir = "${s.scratch}/$id"
+    mkdir(dir)?
+    s.key = key
+    s.id = id.clone()
+    s.error = ""
+    try {
+        let source = match move scan { .Ok(src) => src, .Err(e) => fail e }
+        let _ = build(s.root, source, s.opt, id, dir)?
+        if Platform.stopped() != 0 { return }
+        if s.browser.pipe.pid == 0 {
+            let profile = "${s.scratch}/chrome"
+            mkdir(profile)?
+            s.browser = open_browser(profile)?
+        } else if s.opt.hot {
+            let _ = evaluate(mut s.browser, "window.preview?.snapshot()")?
+        }
+        write_bytes("${s.scratch}/revision", id)?
+        load(mut s.browser, "${s.url}?build=$id", id)?
+    } catch {
+        Failure { message } => {
+            if !s.opt.watch { fail Failure { message } }
+            s.error = message.clone()
+            let text = std.text.replace(std.text.replace(message, "&", "&amp;"), "<", "&lt;")
+            write_bytes("$dir/failure.html", "<!doctype html><meta charset=utf-8><title>Preview failed</title><pre id=error>$text</pre>")?
+            write_bytes("${s.scratch}/revision", id)?
+            if !s.opt.hot {
+                close_browser(mut s.browser)
+                remove_tree("${s.scratch}/chrome")
+            }
+        }
+    }
+    if !old.is_empty() { remove_tree("${s.scratch}/$old") }
+    let error = if s.error.is_empty() { "" } else { ",${error_fields(s.error)}" }
+    let _ = report(s.opt, "{\"session\":\"${s.opt.session}\",\"url\":\"${s.url}\",\"buildId\":\"$id\"$error}")?
+}
+
+priv fn control(mut s: Session, body: str) -> str
+    needs { std.sys.Host, Platform, ChromePipe, Compression } fails { Failure, std.sys.IoError } {
+    let msg = std.json.Value.parse(body) ?? fail Failure { message: "Invalid session request" }
+    let command = cdp_string(msg, "command")
+    if command == "stop" {
+        Platform.stop()
+        return "{\"stopped\":\"${s.opt.session}\"}"
+    }
+    refresh(mut s)?
+    if !s.error.is_empty() { fail Failure { message: s.error.clone() } }
+    let args = msg.get("args") ?? fail Failure { message: "Missing arguments" }
+    let first = args.at(0) ?? std.json.Value.Null
+    let url = "${s.url}?build=${s.id}"
+    if command == "snapshot" {
+        let info = evaluate(mut s.browser, "window.preview.snapshot(${first.encode()})")?
+        return "{\"buildId\":\"${s.id}\",\"snapshot\":${first.encode()},${info[1..]}"
+    }
+    if command == "restore" {
+        let _ = evaluate(mut s.browser, "window.preview.restore(${first.encode()})")?
+        load(mut s.browser, url, s.id)?
+        return act(mut s.browser, "inspect", "[]")?
+    }
+    if command == "replay" {
+        let dir = "${s.scratch}/${s.id}"
+        let token = uuid()?
+        let link = "${s.url}?replay=$token"
+        let html = read_text("$dir/index.html")?
+        let steps = std.text.replace(first.encode(), "<", "\\u003c")
+        html.push("<script>window.replaySteps=$steps</script>")
+        let old = read_text("$dir/replay") ?? ""
+        write_bytes("$dir/$token.html", html)?
+        write_bytes("$dir/replay", token)?
+        if !old.is_empty() { std.sys.Fs.remove("$dir/$old.html") ?? () }
+        try {
+            load(mut s.browser, link, s.id)?
+            let state = act(mut s.browser, "inspect", "[]")?
+            return "{\"url\":\"$link\",${state[1..]}"
+        } catch {
+            e => {
+                std.sys.Fs.remove("$dir/replay")?
+                std.sys.Fs.remove("$dir/$token.html") ?? ()
+                load(mut s.browser, url, s.id)?
+                fail e
+            }
+        }
+    }
+    let state = act(mut s.browser, command, args.encode())?
+    if (std.json.Cursor.new(state).str_or("buildId", "") ?? "") != s.id {
+        fail Failure { message: "Preview build changed during action" }
+    }
+    state
+}
+
+priv fn serve(root: str, scratch: str, opt: Options)
+    needs { std.sys.Host, std.sys.Threads, Platform, ChromePipe, Compression } fails { Failure, std.sys.IoError } {
+    let path = socket_path(opt.session)?
+    let listener = bind_socket(path, opt.session)?
+    let bound = true
+    defer { if bound { std.sys.Fs.remove(path) ?? () } }
+    defer std.sys.Net.close_quiet(move listener)
+    Platform.signals()
+    let (thread, url) = start_web(scratch, opt)?
+    defer std.sys.Thread.join(move thread)
+    defer Platform.stop()
+    let s = Session { root: root.clone(), scratch: scratch.clone(), url, opt: opt.clone() }
+    defer close_browser(mut s.browser)
+    refresh(mut s)?
+    // Keep rebuilds and input on one thread so an action never crosses a reload.
+    while Platform.stopped() == 0 {
+        if Platform.ready(listener.borrow().raw_fd(), 400) <= 0 {
+            if opt.watch && Platform.stopped() == 0 { refresh(mut s)? }
+            continue
+        }
+        let peer = std.sys.Unix.accept(listener)?
+        defer std.sys.Net.close_quiet(move peer)
+        if Platform.timeout(peer.borrow().raw_fd(), 5000) != 0 { continue }
+        let body = receive(peer) ?? continue
+        if body.is_empty() { continue }
+        let reply = control(mut s, body) catch {
+            Failure { message } => "{\"buildId\":\"${s.id}\",${error_fields(message)}}"
+            e => "{\"buildId\":\"${s.id}\",${error_fields("$e")}}"
+        }
+        if Platform.stopped() != 0 {
+            // A caller can immediately reuse the session name after stop returns.
+            std.sys.Fs.remove(path)?
+            bound = false
+            close_browser(mut s.browser)
+        }
+        std.sys.Net.send(peer, reply) catch { std.sys.IoError { .. } => continue }
+    }
+}

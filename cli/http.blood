@@ -1,0 +1,112 @@
+namespace bt
+
+priv shareable extern service Platform {
+    fn owned(path: [u8], socket: i32) -> i32 = "bt_owned"
+    fn signals() = "bt_signals"
+    fn stop() = "bt_stop"
+    fn stopped() -> i32 = "bt_stopped"
+    fn ready(fd: i32, ms: i32) -> i32 = "bt_ready"
+    fn timeout(fd: i32, ms: i32) -> i32 = "bt_timeout"
+}
+
+priv fn respond(peer: std.os.Fd, status: str, body: [u8], headers: str = "Cache-Control: no-store")
+    needs { std.sys.Net } fails { std.sys.IoError } {
+    std.sys.Net.send(peer, "HTTP/1.1 $status\r\nConnection: close\r\nContent-Length: ${body.len}\r\n$headers\r\n\r\n")?
+    std.sys.Net.send(peer, body)?
+}
+
+priv fn accepts_br(request: str) -> bool {
+    for line in std.text.ascii_lower_str(request).split("\r\n") {
+        if line.starts_with("accept-encoding:") {
+            for encoding in line[16..].clone().split(",") {
+                if encoding.trim() == "br" { return true }
+            }
+        }
+    }
+    false
+}
+
+// Serve only the current build. None of the URL paths name user files or
+// agent commands. The controller publishes the revision by atomic rename.
+priv fn http_request(peer: std.os.Fd, scratch: str, watch: bool, hot: bool)
+    needs { std.sys.Fs, std.sys.Net, Platform } fails { std.sys.IoError } {
+    let bytes = std.bytes.Bytes.new()
+    let head = ""
+    if Platform.timeout(peer.borrow().raw_fd(), 1000) != 0 { return }
+    while !head.contains("\r\n\r\n") {
+        if bytes.len() >= 16384 || Platform.stopped() != 0 { return }
+        if std.sys.Net.recv_upto(peer, mut bytes, 16384 - bytes.len())? == 0 { return }
+        head = bytes.to_str() ?? ""
+    }
+    let request = head.split("\r\n")[0].split(" ")
+    if request.len() != 3 { return respond(peer, "400 Bad Request", "")? }
+    if request[0] != "GET" { return respond(peer, "405 Method Not Allowed", "")? }
+    let path = request[1].clone()
+    let id = read_text("$scratch/revision") ?? ""
+    if id.is_empty() { return respond(peer, "503 Service Unavailable", "Building preview")? }
+    let dir = "$scratch/$id"
+    let failed = std.sys.Fs.exists("$dir/failure.html")?
+    if !failed && path.starts_with("/wasm/") && path.len() == 70 && std.enc.is_lower_hex(path[6..]) {
+        let compressed = accepts_br(head)
+        let suffix = if compressed { ".br" } else { "" }
+        let part = "$dir/${path[6..]}$suffix"
+        if std.sys.Fs.exists(part)? {
+            let headers = "Content-Type: application/octet-stream\r\nCache-Control: private, max-age=31536000, immutable\r\nVary: Accept-Encoding"
+            if compressed { headers.push("\r\nContent-Encoding: br") }
+            let data = std.sys.Fs.read(part)?
+            return respond(peer, "200 OK", data, headers)?
+        }
+    }
+    if watch && path == "/revision" { return respond(peer, "200 OK", id)? }
+    let page = "Content-Type: text/html; charset=utf-8\r\nCache-Control: no-store"
+    if path.starts_with("/?replay=") {
+        let current = read_text("$dir/replay") ?? ""
+        if current.is_empty() || path != "/?replay=$current" {
+            return respond(peer, "410 Gone", "Replay expired. Run the sequence again.")?
+        }
+        let html = std.sys.Fs.read("$dir/$current.html")?
+        return respond(peer, "200 OK", html, page)?
+    }
+    if path != "/" && path != "/?build=$id" { return respond(peer, "404 Not Found", "")? }
+    let file = if failed { "failure.html" } else { "index.html" }
+    let html = read_text("$dir/$file") ?? ""
+    if watch && path == "/" {
+        html.push("<script>setInterval(async () => { try { const response = await fetch('/revision'); if (response.ok && await response.text() !== '$id') { try { if ($hot) window.preview?.snapshot() } finally { location.reload() } } } catch {} }, 500)</script>")
+    }
+    respond(peer, if failed { "500 Internal Server Error" } else { "200 OK" }, html, page)?
+}
+
+// Chrome fetches the page and its Wasm chunks while the controller waits for
+// Page.navigate. Keep HTTP independent of that wait and of synchronous builds.
+priv linear struct Web { listener: std.os.Fd, scratch: str, watch: bool, hot: bool }
+
+priv fn web_loop(move web: Web) needs { std.sys.Net, std.sys.Fs, Platform } {
+    let Web { listener, scratch, watch, hot } = move web
+    defer std.sys.Net.close_quiet(move listener)
+    while Platform.stopped() == 0 {
+        if Platform.ready(listener.borrow().raw_fd(), 100) <= 0 { continue }
+        let peer = std.sys.Net.accept(listener) catch { std.sys.IoError { .. } => continue }
+        defer std.sys.Net.close_quiet(move peer)
+        // A browser can cancel an in-flight request on reload.
+        http_request(peer, scratch, watch, hot) catch { std.sys.IoError { .. } => continue }
+    }
+}
+
+priv fn start_web(scratch: str, opt: Options) -> (std.sys.Thread<()>, str)
+    needs { std.sys.Env, std.sys.Net, std.sys.Fs, std.sys.Threads, Platform } fails { Failure, std.sys.IoError } {
+    let value = std.sys.Env.var_non_empty("PORT") ?? "0"
+    let port = std.num.parse_u64(value) ?? 65536
+    if port > 65535 { fail Failure { message: "Invalid PORT: $value" } }
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(port.to_u16()), std.sys.ListenOptions { backlog: 128 })?
+    let bound = std.sys.Net.local_port(listener) catch { e => { std.sys.Net.close_quiet(move listener); fail e } }
+    let web = Web { listener: move listener, scratch: scratch.clone(), watch: opt.watch, hot: opt.hot }
+    match std.sys.Thread.spawn(move web, web_loop) {
+        .Ok(thread) => (move thread, "http://127.0.0.1:$bound/")
+        .Err(err) => {
+            let std.sys.Thread.SpawnError { arg, error } = move err
+            let Web { listener: fd, .. } = move arg
+            std.sys.Net.close_quiet(move fd)
+            fail error
+        }
+    }
+}

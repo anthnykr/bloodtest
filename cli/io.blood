@@ -1,0 +1,52 @@
+namespace bt
+
+priv struct Failure { message: str }
+
+priv fn read_text(path: str) -> str needs { std.sys.Fs } fails { Failure } {
+    std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { kind, .. } => fail Failure { message: "$path: $kind" }
+        std.Malformed => fail Failure { message: "Invalid UTF-8 in $path" }
+    }
+}
+
+priv fn read_bytes(path: str) -> Vec<u8> needs { std.sys.Fs } fails { Failure } {
+    std.sys.Fs.read(path) catch { e => fail Failure { message: "$e" } }
+}
+
+// The launcher sets umask 077. Rename an exclusive sibling over the destination
+// so even a symlink or hard link to a Swift source cannot change that source.
+priv fn write_bytes(path: str, data: [u8]) needs { std.sys.Fs } fails { Failure } {
+    std.sys.Fs.write_atomic(path, data) catch { e => fail Failure { message: "$e" } }
+}
+
+priv fn mkdir(path: str) needs { std.sys.Fs } fails { Failure } {
+    std.sys.Fs.make_dir_all(path) catch { e => fail Failure { message: "$e" } }
+}
+
+priv fn remove_tree(path: str) needs { std.sys.Fs } {
+    // Intermediate build directories also belong to the session's TempDir.
+    std.sys.Fs.remove_tree(path) ?? ()
+}
+
+priv fn exec(tool: str, args: Vec<str>, cwd: str) -> str needs { std.sys.Process } fails { Failure } {
+    let cmd = std.sys.command(tool)
+    cmd.args = args.clone()
+    cmd.cwd = cwd.clone()
+    let result = std.sys.Process.run_status(cmd) catch {
+        std.sys.IoError { kind: .NotFound, .. } => fail Failure { message: "Missing tool: $tool. See README.md for setup." }
+        e => fail Failure { message: "$tool: $e" }
+    }
+    if !(result.status is .Code { code: 0 }) {
+        if !result.stderr.is_empty() { fail Failure { message: result.stderr } }
+        if !result.stdout.is_empty() { fail Failure { message: result.stdout } }
+        fail Failure { message: "$tool failed" }
+    }
+    result.stdout
+}
+
+priv fn sha(data: [u8]) -> str { std.enc.hex_str(std.crypto.sha256(data)) }
+
+priv fn uuid() -> str needs { std.sys.Random } fails { Failure } {
+    let id = std.Uuid.v4() catch { _ => fail Failure { message: "Cannot generate a build ID" } }
+    id.text()
+}
