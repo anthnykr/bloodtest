@@ -1,8 +1,51 @@
 # <img src="web/bloodtest.png" alt="" width="36" align="absmiddle"> BloodTest
 
-Run an interactive SwiftUI screen in a browser from Linux, powered by Blood and WebAssembly. The `bloodtest` CLI lets an agent inspect the screen, interact with it and hand you a replay link. No account, model, npm install or Apple SDK is needed for browser builds.
+**Run SwiftUI in a browser on Linux, without Xcode.** BloodTest compiles your Swift source to WebAssembly without editing it and uses [Blood](https://github.com/anomalyco/blood) for layout. You or your coding agent can inspect a screen, tap controls and replay the interaction from the CLI.
 
-This is an experimental **subset** of SwiftUI. It accepts ordinary Swift source regardless of who wrote it. It does not translate or edit the files. A successful browser build does not guarantee the code builds or looks identical on iOS.
+[Quick start](#quick-start) · [Install](#install-the-toolchains) · [Native comparisons](#native-comparisons) · [SwiftUI coverage](#swiftui-coverage) · [MIT license](LICENSE)
+
+<p align="center">
+  <a href="examples/Luma.swift"><img width="30%" src="docs/luma.gif" alt="Luma switches landscapes and pulls three glass lenses apart"></a>&nbsp;
+  <a href="examples/FrostRush.swift"><img width="30%" src="docs/frost-rush.gif" alt="A snowboarder carves and backflips over gates in Frost Rush"></a>&nbsp;
+  <a href="examples/Prism.swift"><img width="30%" src="docs/prism.gif" alt="Prism changes shape, twist and color as the controls move"></a>
+</p>
+
+Recorded in Chromium: [Luma](#try-liquid-glass-with-luma) explores Liquid Glass, [Frost Rush](#play-frost-rush) draws a 3D course with `Canvas`, and [Prism](#try-stateful-iteration-with-prism) animates a gradient poster. Select a GIF to open its Swift source.
+
+BloodTest implements an **experimental subset of SwiftUI**. Use it to iterate on a view, then verify the app in Xcode before shipping. Browser builds need no Apple SDK, account, AI model or npm install.
+
+## Quick start
+
+With the [toolchains installed](#install-the-toolchains), start a watched preview of [Counter](examples/Counter.swift):
+
+```sh
+git clone https://github.com/anthnykr/bloodtest.git
+cd bloodtest
+./bloodtest run examples/Counter.swift --watch --json
+```
+
+Open the URL it prints, or drive the agent's browser from a second terminal in the same directory:
+
+```sh
+./bloodtest inspect --json
+./bloodtest tap Increment --json
+./bloodtest replay examples/counter.json --json
+```
+
+The tap returns `Count: 1`. [Replay](examples/counter.json) starts fresh, increments twice, turns on **Double steps** and increments again. Open the returned local link to watch it reach `Count: 4`. Keep the server running until you're done, then run `./bloodtest stop`.
+
+## Native comparisons
+
+The [visual regression suite](tests/parity.mjs) renders the same Swift source in the iOS 26.5 Simulator and Chromium. On the [initial commit](https://github.com/anthnykr/bloodtest/commit/f00004115f5d4f38d77ba694bd1dc7bca0e04810), **all 500 comparisons scored below 1% normalized RGB error**. The mean was 0.215% and the highest was 0.913% on Counter.
+
+In the right column, black pixels match exactly. Brighter pixels show where the renders differ. Look at the white stripe refracted through the [clear glass](tests/parity/GlassScenes.swift) lens (0.64% error) and the text on the [boarding pass](tests/parity/ScreenScene.swift) (0.83%).
+
+| SwiftUI · iOS | BloodTest · Web | Pixel difference |
+| :---: | :---: | :---: |
+| ![Native clear glass](tests/parity/glass/GlassClear.png) | ![BloodTest clear glass](docs/GlassClear.browser.png) | ![Differences along the glass edges and refracted stripe](docs/GlassClear.diff.png) |
+| ![Native boarding pass](tests/parity/matrix/ScreenScene.boardingPass.phone.png) | ![BloodTest boarding pass](docs/ScreenScene.boardingPass.phone.browser.png) | ![Differences around lettering on the boarding pass](docs/ScreenScene.boardingPass.phone.diff.png) |
+
+The score compares color totals in 4 × 4 point tiles, so it **doesn't count mismatched pixels**. These are static fixtures across multiple sizes on one simulator. They don't measure interaction, animation timing or compatibility with arbitrary apps. [Run the comparisons on Linux](#check-visual-regressions-against-apple-swiftui) using the included native captures.
 
 ## Install the toolchains
 
@@ -26,23 +69,17 @@ swiftc --version && swift sdk list && blood --version && wasm-ld --version
 
 The build looks under `~/.swiftpm/swift-sdks` for the matching release. If needed, set `SWIFT_WASM_SDK` to the directory containing `WASI.sdk` and `swift.xctoolchain`. `SWIFTC` and `BLOOD` can override the executable paths. The first build caches the compatibility module, Blood renderer and preview compiler plugin in `.build/`. The plugin uses the SwiftSyntax libraries bundled with the host Swift toolchain.
 
-## Run a preview
+## Control a preview
+
+With the [Counter session](#quick-start) running, switch to a landscape tablet and capture the studio:
 
 ```sh
-./bloodtest run examples/Counter.swift --watch --json
-```
-
-Keep the process running. Open the printed URL or use the following commands in another terminal. For the animated flight game, run `./bloodtest run examples/Updraft.swift --session flight` and pass `--session flight` to each command. The default session is `default`. Set `PORT` to choose a loopback port.
-
-```sh
-./bloodtest inspect --json
-./bloodtest tap Increment --json
 ./bloodtest device tablet --json
 ./bloodtest device rotate --json
 ./bloodtest screenshot --output preview.png --json
-./bloodtest replay examples/counter.json --json
-./bloodtest stop --json
 ```
+
+To run a second preview alongside Counter, start `./bloodtest run examples/Updraft.swift --session flight` and pass `--session flight` to each command for that game. The default session is `default`. Set `PORT` to choose a loopback port.
 
 `run --json` prints one object per build. Wait for a record without `error` before acting. `inspect`, `tap`, `hold`, `fill`, `drag`, `scroll`, `device` and `replay` return the current `buildId`, device size in points, visible text nodes and named controls. Match by label or accessibility identifier. Generated `view-N` IDs can change between frames. Missing, disabled and ambiguous controls fail. `fill Name 'Ada'` replaces a text field. `screenshot` captures the entire studio as PNG.
 
@@ -148,6 +185,8 @@ For `Image("Cover")`, pass a directory containing the Swift files and `Assets.xc
 
 Swift owns the view tree, actions, state and tasks. The browser bridges Swift values to a flat display list. `engine/layout.blood` runs as a separate Wasm module, measures and places the tree, and emits drawing commands. The host measures fonts, paints to Canvas, provides timers and maps accessible DOM controls to Swift callbacks. No other SwiftUI implementation or Blood UI framework is linked.
 
+## SwiftUI coverage
+
 | Area | Supported subset | Limits |
 | --- | --- | --- |
 | Structure | `App`, `WindowGroup`, custom views, `ViewBuilder`, conditionals, `ForEach`, `Group`, `AnyView` | Single scene |
@@ -195,3 +234,7 @@ On Apple Silicon with Xcode and one booted iPhone simulator, run `bash tests/sim
 Run `bash tests/simulator.sh --record-matrix` separately to capture the four-size matrix. For glass, boot an iPhone 17 Pro simulator in portrait on iOS 26.5 with default accessibility settings. Run `bash tests/simulator.sh --record-glass` and leave the simulator untouched as each scene launches. The script crops the center of each `simctl` screenshot and downsamples from 3× to 2× in sRGB. The same source-hash and review rules apply.
 
 For the native smoke test, `bash tests/simulator.sh` compiles and installs all seven examples and opens Counter. Use an iOS 26+ SDK and simulator for Luma. Run `xcrun simctl launch booted local.preview.Luma` to open it, or replace `Luma` with `Prism`, `FrostRush`, `Solstice`, `Library` or `Updraft`.
+
+## License
+
+BloodTest is available under the [MIT License](LICENSE).
